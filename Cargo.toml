@@ -1,0 +1,23 @@
+[package]
+name = "normandy"
+version = "0.1.0"
+edition = "2021"
+description = "Normandy - a fast, quiet LLM inference engine for GGUF models, written in Rust"
+license = "MIT"
+
+[[bin]]
+name = "normandy"
+path = "src/main.rs"
+
+[dependencies]
+# intentionally empty: std only, no crate downloads
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[profile.dev]
+opt-level = 2

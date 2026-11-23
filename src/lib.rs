@@ -1,0 +1,11 @@
+//! Normandy: a fast, quiet LLM inference engine for GGUF models.
+pub mod gguf;
+pub mod quant;
+pub mod tokenizer;
+pub mod linalg;
+pub mod models;
+pub mod ops;
+pub mod cpu;
+pub mod prof;
+pub mod pool;
+pub mod cuda;
