@@ -232,16 +232,17 @@ fn selftest(g: &'static Gguf) {
             continue;
         }
         let w = Weight::from(g, t);
-        if !cpu::supported(w.ty) {
+        let iq1 = matches!(w.ty, normandy::quant::GType::IQ1_S | normandy::quant::GType::IQ1_M);
+        if !cpu::supported(w.ty) && !iq1 {
             println!("{:8} {:32} reference path only", t.ty.name(), t.name);
             continue;
         }
-        // decoder exactness on the first rows
+        // decoder exactness on the first rows (IQ1 has only the AVX2 decoder: checked through the matmul below)
         let (bb, be) = (w.ty.block_bytes(), w.ty.block_elems());
         let mut dec = cpu::Dec::new();
         let (mut a, mut b) = (vec![0f32; 256], vec![0f32; 256]);
         let mut worst = 0f32;
-        for blk in w.data[..w.row_bytes() * 4].chunks_exact(bb) {
+        for blk in w.data[..if iq1 { 0 } else { w.row_bytes() * 4 }].chunks_exact(bb) {
             cpu::decode(w.ty, blk, &mut dec);
             cpu::dec_to_f32(&dec, &mut a);
             normandy::quant::dequant_block(w.ty, blk, &mut b);

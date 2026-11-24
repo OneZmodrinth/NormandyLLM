@@ -787,12 +787,19 @@ extern "C" __global__ void silu_mul(float* g, const float* u, int n) {
 
 // ------------------------------------------------------------------------------------- gated attention
 // qg: [n][nh][2*hd] -> q [n][nh][hd] (RMSNorm + RoPE), gate [n][nh][hd]; k: [n][nkv][hd] RMSNorm + RoPE in place
+// RoPE angle pos * base^(-2i/n) in double precision, reduced to [-pi, pi] before the (fast) sincos: with a base of 1e7
+// and positions up to 1e5+ the float / fast-math versions are off by several hundredths of a radian
+__device__ __forceinline__ void rope_sc(int pos, int i, int n, float base, float& s, float& c) {
+    double th = (double)pos * exp2(-2.0 * (double)i / (double)n * log2((double)base));
+    th -= 6.283185307179586 * rint(th * 0.15915494309189535);
+    sincosf((float)th, &s, &c);
+}
+
 __device__ __forceinline__ void rope_row(float* v, int pos, int n_rot, float base, int tid, int nt) {
     int half = n_rot / 2;
     for (int i = tid; i < half; i += nt) {
-        float theta = (float)pos * powf(base, -2.f * (float)i / (float)n_rot);
         float s, c;
-        sincosf(theta, &s, &c);
+        rope_sc(pos, i, n_rot, base, s, c);
         float a = v[i], b = v[i + half];
         v[i] = a * c - b * s;
         v[i + half] = a * s + b * c;
@@ -804,9 +811,8 @@ __device__ __forceinline__ void rope_row_m(float* v, int pt, int ph, int pw, int
     int half = n_rot / 2;
     for (int i = tid; i < half; i += nt) {
         int p = (i % 3 == 1 && i < 3 * s1) ? ph : (i % 3 == 2 && i < 3 * s2) ? pw : pt;
-        float theta = (float)p * powf(base, -2.f * (float)i / (float)n_rot);
         float s, c;
-        sincosf(theta, &s, &c);
+        rope_sc(p, i, n_rot, base, s, c);
         float a = v[i], b = v[i + half];
         v[i] = a * c - b * s;
         v[i + half] = a * s + b * c;

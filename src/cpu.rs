@@ -3,7 +3,7 @@
 //! Activations are quantized per 256 values to int8 (like ggml's Q8_K). Every weight block is decoded into 256
 //! int8 values + one scale (and min) per 16 values, then multiplied with AVX2 integer instructions:
 //!   y = dx * sum_g ( sc[g] * <q_g, xq_g>  -  mn[g] * sum(xq_g) )        (g = 16 groups of 16 values)
-//! Types whose values do not fit this form (IQ1_*, F16, ...) use the exact reference path.
+//! Types whose values do not fit this form (F16, ...) use the exact reference path (IQ1_* only have the AVX2 form).
 
 use crate::linalg::{dot, Weight};
 use crate::quant::tables::*;
@@ -446,7 +446,11 @@ unsafe impl Sync for SendPtr {}
 /// y (n x rows) = x (n x cols) * W^T on the CPU. Integer path where the type allows it.
 pub fn matmul(w: &Weight, x: &[f32], n: usize, y: &mut [f32]) {
     let _p = crate::prof::scope(w.ty.name());
-    if !supported(w.ty) || w.cols % QK_K != 0 {
+    #[cfg(target_arch = "x86_64")]
+    let iq1_avx = matches!(w.ty, GType::IQ1_S | GType::IQ1_M) && has_avx2() && std::env::var("NORMANDY_NO_AVX").is_err();
+    #[cfg(not(target_arch = "x86_64"))]
+    let iq1_avx = false;
+    if !(supported(w.ty) || iq1_avx) || w.cols % QK_K != 0 {
         return crate::linalg::matmul_ref(w, x, n, y);
     }
     let xq: Vec<Q8> = (0..n).map(|i| quantize_q8(&x[i * w.cols..(i + 1) * w.cols])).collect();
@@ -556,7 +560,13 @@ mod avx {
             let a1 = (p.add(8 * ib + 4) as *const u32).read_unaligned();
             let sc = 2 * (a1 >> 28) as i32 + 1;
             o.s16[ib] = s1(sc);
-            o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2XXS_GRID.as_ptr() as *const i64, _mm_cvtepu8_epi32(_mm_cvtsi32_si128(a0 as i32)));
+            if nogather() {
+                let t = IQ2XXS_GRID.as_ptr() as *const i64;
+                let g = |k: u32| *t.add(((a0 >> (8 * k)) & 255) as usize);
+                o.qa[ib] = _mm256_set_epi64x(g(3), g(2), g(1), g(0));
+            } else {
+                o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2XXS_GRID.as_ptr() as *const i64, _mm_cvtepu8_epi32(_mm_cvtsi32_si128(a0 as i32)));
+            }
             o.sg[ib] = signs4(ksigns4(a1));
         }
         o.has_min = false;
@@ -568,9 +578,15 @@ mod avx {
         for ib in 0..8 {
             let sc = *b.get_unchecked(66 + ib) as i32;
             o.s16[ib] = s2(2 * (sc & 0xf) + 1, 2 * (sc >> 4) + 1);
-            let qv = _mm_cvtepu16_epi32(_mm_loadl_epi64(b.as_ptr().add(2 + 8 * ib) as *const __m128i));
-            o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2XS_GRID.as_ptr() as *const i64, _mm_and_si128(qv, _mm_set1_epi32(511)));
             let q = (b.as_ptr().add(2 + 8 * ib) as *const u64).read_unaligned();
+            if nogather() {
+                let t = IQ2XS_GRID.as_ptr() as *const i64;
+                let g = |k: u32| *t.add(((q >> (16 * k)) & 511) as usize);
+                o.qa[ib] = _mm256_set_epi64x(g(3), g(2), g(1), g(0));
+            } else {
+                let qv = _mm_cvtepu16_epi32(_mm_loadl_epi64(b.as_ptr().add(2 + 8 * ib) as *const __m128i));
+                o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2XS_GRID.as_ptr() as *const i64, _mm_and_si128(qv, _mm_set1_epi32(511)));
+            }
             let sgn = |k: u32| *KSIGNS_IQ2XS.get_unchecked(((q >> (16 * k + 9)) & 127) as usize) as u32;
             o.sg[ib] = signs4(sgn(0) | sgn(1) << 8 | sgn(2) << 16 | sgn(3) << 24);
         }
@@ -584,9 +600,16 @@ mod avx {
         for ib in 0..8 {
             let sc = *scales.add(ib) as i32;
             o.s16[ib] = s2(2 * (sc & 0xf) + 1, 2 * (sc >> 4) + 1);
-            let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((qs.add(4 * ib) as *const u32).read_unaligned() as i32));
-            let hb = _mm_and_si128(_mm_sllv_epi32(_mm_set1_epi32(*qh.add(ib) as i32), _mm_setr_epi32(8, 6, 4, 2)), _mm_set1_epi32(0x300));
-            o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2S_GRID.as_ptr() as *const i64, _mm_or_si128(lo, hb));
+            if nogather() {
+                let t = IQ2S_GRID.as_ptr() as *const i64;
+                let (l, h) = ((qs.add(4 * ib) as *const u32).read_unaligned(), *qh.add(ib) as u32);
+                let g = |k: u32| *t.add((((l >> (8 * k)) & 255) | (((h >> (2 * k)) & 3) << 8)) as usize);
+                o.qa[ib] = _mm256_set_epi64x(g(3), g(2), g(1), g(0));
+            } else {
+                let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((qs.add(4 * ib) as *const u32).read_unaligned() as i32));
+                let hb = _mm_and_si128(_mm_sllv_epi32(_mm_set1_epi32(*qh.add(ib) as i32), _mm_setr_epi32(8, 6, 4, 2)), _mm_set1_epi32(0x300));
+                o.qa[ib] = _mm256_i32gather_epi64::<8>(IQ2S_GRID.as_ptr() as *const i64, _mm_or_si128(lo, hb));
+            }
             o.sg[ib] = signs4((signs.add(4 * ib) as *const u32).read_unaligned());
         }
         o.has_min = false;
@@ -600,8 +623,15 @@ mod avx {
             let aux = (ss.add(4 * ib) as *const u32).read_unaligned();
             let sc = 2 * (aux >> 28) as i32 + 1;
             o.s16[ib] = s1(sc);
-            let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * ib) as *const __m128i));
-            o.qa[ib] = _mm256_i32gather_epi32::<4>(IQ3XXS_GRID.as_ptr() as *const i32, idx);
+            if nogather() {
+                let t = IQ3XXS_GRID.as_ptr() as *const i32;
+                let q = qs.add(8 * ib);
+                let g = |k: usize| *t.add(*q.add(k) as usize);
+                o.qa[ib] = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+            } else {
+                let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * ib) as *const __m128i));
+                o.qa[ib] = _mm256_i32gather_epi32::<4>(IQ3XXS_GRID.as_ptr() as *const i32, idx);
+            }
             o.sg[ib] = signs4(ksigns4(aux));
         }
         o.has_min = false;
@@ -615,10 +645,17 @@ mod avx {
             let s4 = (*scales.add(ib / 2) >> (4 * (ib % 2))) & 0xf;
             let sc = 1 + 2 * s4 as i32;
             o.s16[ib] = s1(sc);
-            let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * ib) as *const __m128i));
-            let hb = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(*qh.add(ib) as i32), _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
-                                      _mm256_set1_epi32(256));
-            o.qa[ib] = _mm256_i32gather_epi32::<4>(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo, hb));
+            if nogather() {
+                let t = IQ3S_GRID.as_ptr() as *const i32;
+                let (q, h) = (qs.add(8 * ib), *qh.add(ib) as usize);
+                let g = |k: usize| *t.add(*q.add(k) as usize | (((h >> k) & 1) << 8));
+                o.qa[ib] = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+            } else {
+                let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs.add(8 * ib) as *const __m128i));
+                let hb = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(*qh.add(ib) as i32), _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
+                                          _mm256_set1_epi32(256));
+                o.qa[ib] = _mm256_i32gather_epi32::<4>(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo, hb));
+            }
             o.sg[ib] = signs4((signs.add(4 * ib) as *const u32).read_unaligned());
         }
         o.has_min = false;
@@ -701,6 +738,56 @@ mod avx {
 
     /// other types: scalar decode, integer scales recovered from the float ones
     #[inline(always)]
+    /// IQ1: values 8 * grid (-1 / 0 / 1) + delta (+-1), block scale d / 8; qa = |v|, sg = v
+    #[inline(always)]
+    unsafe fn iq1_vals(g: __m256i, delta: __m256i, o: &mut DecI, ib: usize) {
+        let g2 = _mm256_add_epi8(g, g);
+        let g4 = _mm256_add_epi8(g2, g2);
+        let v = _mm256_add_epi8(_mm256_add_epi8(g4, g4), delta);
+        o.qa[ib] = _mm256_sign_epi8(v, v);
+        o.sg[ib] = v;
+    }
+
+    #[inline(always)]
+    pub unsafe fn dec_iq1_s(b: &[u8], o: &mut DecI) {
+        o.d = rd16(b, 0) * 0.125;
+        let (qs, qh) = (b.as_ptr().add(2), b.as_ptr().add(34));
+        let t = IQ1S_GRID.as_ptr() as *const i64;
+        for ib in 0..8 {
+            let h = (qh.add(2 * ib) as *const u16).read_unaligned() as u32;
+            let q = (qs.add(4 * ib) as *const u32).read_unaligned();
+            let gi = |l: u32| *t.add((((q >> (8 * l)) & 255) | (((h >> (3 * l)) & 7) << 8)) as usize);
+            let g = _mm256_set_epi64x(gi(3), gi(2), gi(1), gi(0));
+            let delta = _mm256_set1_epi8(if h & 0x8000 != 0 { -1 } else { 1 });
+            iq1_vals(g, delta, o, ib);
+            o.s16[ib] = s1(2 * ((h >> 12) & 7) as i32 + 1);
+        }
+        o.has_min = false;
+    }
+
+    #[inline(always)]
+    pub unsafe fn dec_iq1_m(b: &[u8], o: &mut DecI) {
+        let sc = |i: usize| (b.as_ptr().add(48 + 2 * i) as *const u16).read_unaligned() as u32;
+        let dh = (sc(0) >> 12) | ((sc(1) >> 8) & 0xf0) | ((sc(2) >> 4) & 0xf00) | (sc(3) & 0xf000);
+        o.d = f16_to_f32(dh as u16) * 0.125;
+        let (qs, qh) = (b.as_ptr(), b.as_ptr().add(32));
+        let t = IQ1S_GRID.as_ptr() as *const i64;
+        for ib in 0..8 {
+            let q = (qs.add(4 * ib) as *const u32).read_unaligned();
+            let (h0, h1) = (*qh.add(2 * ib) as u32, *qh.add(2 * ib + 1) as u32);
+            let hb = |l: u32| if l < 2 { h0 } else { h1 };
+            let gi = |l: u32| *t.add((((q >> (8 * l)) & 255) | (((hb(l) >> (4 * (l & 1))) & 7) << 8)) as usize);
+            let g = _mm256_set_epi64x(gi(3), gi(2), gi(1), gi(0));
+            let dl = |l: u32| -> i64 { if hb(l) & (if l & 1 == 1 { 0x80 } else { 0x08 }) != 0 { -1 } else { 0x0101010101010101 } };
+            let delta = _mm256_set_epi64x(dl(3), dl(2), dl(1), dl(0));
+            iq1_vals(g, delta, o, ib);
+            let sv = sc(ib / 2);
+            let sh = 6 * (ib as u32 & 1);
+            o.s16[ib] = s2(2 * ((sv >> sh) & 7) as i32 + 1, 2 * ((sv >> (sh + 3)) & 7) as i32 + 1);
+        }
+        o.has_min = false;
+    }
+
     pub unsafe fn dec_generic(t: GType, b: &[u8], o: &mut DecI, tmp: &mut Dec) {
         decode(t, b, tmp);
         let (d, dmin) = match t {
@@ -757,6 +844,13 @@ mod avx {
         }
     }
 
+    /// grid lookups by scalar loads instead of AVX2 gathers (slow on AMD Zen)
+    #[inline(always)]
+    fn nogather() -> bool {
+        static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *M.get_or_init(|| std::env::var("NORMANDY_GATHER").map(|v| v == "0").unwrap_or(true))
+    }
+
     /// microbenchmark switch (NORMANDY_KB_MODE): 0 normal, 1 decode only, 2 dot only
     fn kb_mode() -> u8 {
         static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -802,6 +896,8 @@ mod avx {
             GType::IQ4_XS => go!(|b, o| dec_iq4_xs(b, o)),
             GType::Q2_K => go!(|b, o| dec_q2_k(b, o)),
             GType::Q4_K => go!(|b, o| dec_q4_k(b, o)),
+            GType::IQ1_S => go!(|b, o| dec_iq1_s(b, o)),
+            GType::IQ1_M => go!(|b, o| dec_iq1_m(b, o)),
             t => go!(|b, o| dec_generic(t, b, o, &mut tmp)),
         }
     }

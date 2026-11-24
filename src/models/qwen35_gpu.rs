@@ -24,6 +24,15 @@ struct DW {
     cols: usize,
 }
 
+/// non-owning view of (a row range of) a device weight
+#[derive(Clone, Copy)]
+struct WV {
+    ptr: u64,
+    ty: GType,
+    rows: usize,
+    cols: usize,
+}
+
 enum Mixer {
     Delta { qkv: DW, z: DW, beta: DW, alpha: DW, dt_bias: Buf, a: Buf, conv: Buf, norm: Buf, out: DW },
     Attn { q: DW, k: DW, v: DW, q_norm: Buf, k_norm: Buf, o: DW },
@@ -104,6 +113,8 @@ pub struct GpuModel {
     snap_n: usize,
     /// vision encoder (mmproj) on device 0
     pub vision: Option<crate::models::vision::Vision>,
+    /// MTP drafts only over LM-head rows [0, k) and [s, n_vocab) (frequent tokens + the special tokens)
+    pub draft_vocab: Option<(usize, usize)>,
     /// rope position of KV row r = r + rope_delta (set per forward); `use_pos3`: per-row (t, h, w) in scratch.pos3
     rope_delta: i64,
     use_pos3: bool,
@@ -132,6 +143,25 @@ pub struct GpuState {
 }
 
 pub const PS_SLOTS: usize = 2;
+
+/// a prompt checkpoint copied to host memory (prompt cache in RAM): recurrent state, used KV rows, MTP state
+pub struct HostState {
+    meta: (usize, usize, bool, i64),
+    conv: Vec<Option<Vec<u8>>>,
+    ssm: Vec<Option<Vec<u8>>>,
+    kv: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+    mtp_kv: Option<(Vec<u8>, Vec<u8>)>,
+    h_last: Option<Vec<u8>>,
+}
+
+impl HostState {
+    pub fn bytes(&self) -> usize {
+        let v = |x: &Option<Vec<u8>>| x.as_ref().map_or(0, |b| b.len());
+        let p = |x: &Option<(Vec<u8>, Vec<u8>)>| x.as_ref().map_or(0, |(a, b)| a.len() + b.len());
+        self.conv.iter().map(v).sum::<usize>() + self.ssm.iter().map(v).sum::<usize>() + self.kv.iter().map(p).sum::<usize>()
+            + p(&self.mtp_kv) + v(&self.h_last)
+    }
+}
 
 /// Can this model run on the GPU backend? (architecture + a kernel for every matrix type)
 pub fn supported(g: &Gguf) -> Result<(), String> {
@@ -401,7 +431,7 @@ impl GpuModel {
             }
             None => None,
         };
-        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, rope_delta: 0, use_pos3: false, vision,
+        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, rope_delta: 0, use_pos3: false, vision, draft_vocab: None,
                       taps: None, pending: false, spec: true })
     }
 
@@ -477,11 +507,15 @@ impl GpuModel {
 
     /// y = W x for n rows, x already quantized (or raw f32 for float weights)
     fn mv(&mut self, dev: usize, w: &DW, x: u64, n: usize, y: u64) -> Result<(), String> {
+        self.mv_v(dev, WV { ptr: w.buf.ptr, ty: w.ty, rows: w.rows, cols: w.cols }, x, n, y)
+    }
+
+    fn mv_v(&mut self, dev: usize, w: WV, x: u64, n: usize, y: u64) -> Result<(), String> {
         let name = kname(w.ty)?;
         let q8 = self.scratch[dev].q8.ptr;
         let d = &mut self.devs[dev];
-        let args = [Arg::P(w.buf.ptr), Arg::I(w.rows as i32), Arg::I((w.cols / 256) as i32), Arg::P(q8), Arg::P(y), Arg::I(n as i32)];
-        let fargs = [Arg::P(w.buf.ptr), Arg::I(w.rows as i32), Arg::I(w.cols as i32), Arg::P(x), Arg::P(y), Arg::I(n as i32)];
+        let args = [Arg::P(w.ptr), Arg::I(w.rows as i32), Arg::I((w.cols / 256) as i32), Arg::P(q8), Arg::P(y), Arg::I(n as i32)];
+        let fargs = [Arg::P(w.ptr), Arg::I(w.rows as i32), Arg::I(w.cols as i32), Arg::P(x), Arg::P(y), Arg::I(n as i32)];
         match w.ty {
             GType::BF16 if n >= 8 && w.rows <= 64 && w.cols % 256 == 0 && std::env::var("NORMANDY_OLD_BF16").is_err() => d.launch("mv_bf16_t2", (n as u32).div_ceil(4), 256, 0, &fargs),
             GType::BF16 if n > 1 => d.launch("mv_bf16_b", ((w.rows * n) as u32).div_ceil(8), 256, 0, &fargs),
@@ -891,11 +925,27 @@ impl GpuModel {
             }
             self.devs[0].launch("rmsnorm", 1, 256, 0, &[Arg::P(x0), Arg::P(m.head_norm.ptr), Arg::P(h0), Arg::I(d as i32), Arg::F(self.cfg.eps)])?;
             self.quant(0, h0, 1, d)?;
-            let (outw, lg) = (&self.output as *const DW, self.logits.ptr);
-            self.mv(0, unsafe { &*outw }, h0, 1, lg)?;
-            let mut logits = vec![0f32; self.cfg.n_vocab];
-            self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
-            let (best, p) = top1_prob(&logits);
+            let (best, p) = match self.draft_vocab {
+                Some((k, st)) => {
+                    let o = WV { ptr: self.output.buf.ptr, ty: self.output.ty, rows: k, cols: self.output.cols };
+                    let rb = (o.cols / o.ty.block_elems() * crate::cuda::padded_block_bytes(o.ty)) as u64;
+                    let lg = self.logits.ptr;
+                    self.mv_v(0, o, h0, 1, lg)?;
+                    let tail = self.cfg.n_vocab - st;
+                    self.mv_v(0, WV { ptr: o.ptr + st as u64 * rb, rows: tail, ..o }, h0, 1, lg + (k * 4) as u64)?;
+                    let mut logits = vec![0f32; k + tail];
+                    self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+                    let (b, p) = top1_prob(&logits);
+                    (if (b as usize) < k { b } else { (st + b as usize - k) as u32 }, p)
+                }
+                None => {
+                    let (outw, lg) = (&self.output as *const DW, self.logits.ptr);
+                    self.mv(0, unsafe { &*outw }, h0, 1, lg)?;
+                    let mut logits = vec![0f32; self.cfg.n_vocab];
+                    self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+                    top1_prob(&logits)
+                }
+            };
             if i > 0 && p < pmin {
                 break;
             }
@@ -946,6 +996,73 @@ impl GpuModel {
             self.devs[0].copy(b.ptr + (slot * a.bytes) as u64, a.ptr, a.bytes)?;
         }
         st.ps_meta[slot] = Some((st.pos, st.mtp_pos, st.h_pending, st.rope_delta));
+        Ok(())
+    }
+
+    /// checkpoint `slot` with the KV rows below it -> host memory
+    pub fn ckpt_to_host(&mut self, st: &GpuState, slot: usize) -> Result<Option<HostState>, String> {
+        let Some(meta) = st.ps_meta[slot] else { return Ok(None) };
+        let (pos, mpos) = (meta.0, meta.1);
+        let c = self.cfg_clone();
+        let row = c.n_head_kv * kv_row_bytes(self.kv_q8, c.head_dim);
+        let rd = |d: &Device, ptr: u64, n: usize| -> Result<Vec<u8>, String> {
+            let mut v = vec![0u8; n];
+            d.read_raw(ptr, &mut v)?;
+            Ok(v)
+        };
+        let mut h = HostState { meta, conv: vec![], ssm: vec![], kv: vec![], mtp_kv: None, h_last: None };
+        for il in 0..c.n_layer {
+            let d = &self.devs[self.layers[il].dev];
+            match (&st.conv[il], &st.conv_ps[il], &st.ssm[il], &st.ssm_ps[il]) {
+                (Some(cs), Some(cp), Some(ss), Some(sp)) => {
+                    h.conv.push(Some(rd(d, cp.ptr + (slot * cs.bytes) as u64, cs.bytes)?));
+                    h.ssm.push(Some(rd(d, sp.ptr + (slot * ss.bytes) as u64, ss.bytes)?));
+                }
+                _ => {
+                    h.conv.push(None);
+                    h.ssm.push(None);
+                }
+            }
+            h.kv.push(match &st.kv[il] {
+                Some((k, v)) if pos > 0 => Some((rd(d, k.ptr, pos * row)?, rd(d, v.ptr, pos * row)?)),
+                _ => None,
+            });
+        }
+        if let Some((k, v)) = &st.mtp_kv {
+            if mpos > 0 {
+                h.mtp_kv = Some((rd(&self.devs[0], k.ptr, mpos * row)?, rd(&self.devs[0], v.ptr, mpos * row)?));
+            }
+        }
+        if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
+            h.h_last = Some(rd(&self.devs[0], b.ptr + (slot * a.bytes) as u64, a.bytes)?);
+        }
+        Ok(Some(h))
+    }
+
+    /// host checkpoint -> the live state (KV rows, recurrent state, MTP state, positions)
+    pub fn host_to_state(&mut self, st: &mut GpuState, h: &HostState) -> Result<(), String> {
+        for il in 0..self.cfg.n_layer {
+            let d = &self.devs[self.layers[il].dev];
+            if let (Some(cs), Some(hc)) = (&st.conv[il], &h.conv[il]) {
+                d.write_raw(cs.ptr, hc)?;
+            }
+            if let (Some(ss), Some(hs)) = (&st.ssm[il], &h.ssm[il]) {
+                d.write_raw(ss.ptr, hs)?;
+            }
+            if let (Some((k, v)), Some((hk, hv))) = (&st.kv[il], &h.kv[il]) {
+                d.write_raw(k.ptr, hk)?;
+                d.write_raw(v.ptr, hv)?;
+            }
+        }
+        if let (Some((k, v)), Some((hk, hv))) = (&st.mtp_kv, &h.mtp_kv) {
+            self.devs[0].write_raw(k.ptr, hk)?;
+            self.devs[0].write_raw(v.ptr, hv)?;
+        }
+        if let (Some(a), Some(hl)) = (&st.h_last, &h.h_last) {
+            self.devs[0].write_raw(a.ptr, hl)?;
+        }
+        (st.pos, st.mtp_pos, st.h_pending, st.rope_delta) = h.meta;
+        st.ps_meta = [None; PS_SLOTS];
         Ok(())
     }
 

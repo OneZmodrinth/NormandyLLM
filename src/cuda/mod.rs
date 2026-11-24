@@ -167,6 +167,20 @@ impl Device {
         self.sync()
     }
 
+    /// device bytes -> host (synchronous)
+    pub fn read_raw(&self, src: CUdeviceptr, out: &mut [u8]) -> Result<(), String> {
+        self.bind();
+        chk(drv(), unsafe { (drv().cuMemcpyDtoHAsync_v2)(out.as_mut_ptr() as *mut c_void, src, out.len(), self.stream) }, "read")?;
+        self.sync()
+    }
+
+    /// host bytes -> device (synchronous)
+    pub fn write_raw(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
+        self.bind();
+        chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(dst, data.as_ptr() as *const c_void, data.len(), self.stream) }, "write")?;
+        self.sync()
+    }
+
     pub fn copy(&self, dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> Result<(), String> {
         chk(drv(), unsafe { (drv().cuMemcpyDtoDAsync_v2)(dst, src, bytes, self.stream) }, "copy")
     }

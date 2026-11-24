@@ -168,6 +168,9 @@ pub struct Engine {
     im_start: Option<u32>,
     /// encoded images by content hash (chat clients resend the whole history every turn)
     images: Vec<(u64, Arc<ImageEmb>)>,
+    /// prompt cache in host RAM (LRU): turn checkpoints that other requests pushed out of the GPU state
+    host: Vec<(Vec<u32>, crate::models::qwen35_gpu::HostState)>,
+    host_budget: usize,
 }
 
 /// checkpoint slots: start of the last turn of the previous prompt, end of the previous prompt
@@ -196,11 +199,23 @@ impl Engine {
             Backend::Cpu(Box::new(m), Box::new(st), vec![None, None])
         };
         let spec = spec && matches!(&be, Backend::Gpu(m, _) if m.has_mtp());
+        let mut be = be;
+        if let Backend::Gpu(m, _) = &mut be {
+            // drafts over the frequent tokens (low ids of the byte-level BPE vocab) + the special tokens at the end
+            let k: usize = std::env::var("NORMANDY_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+            let first_special = tok.token_type.iter().enumerate().skip(k).find(|(_, &t)| t == 3 || t == 4).map(|(i, _)| i);
+            if k > 0 && k < m.cfg.n_vocab {
+                if let Some(st) = first_special.filter(|&s| m.cfg.n_vocab - s <= 4096) {
+                    m.draft_vocab = Some((k, st));
+                }
+            }
+        }
         let n_ctx = match &be { Backend::Gpu(m, _) => m.max_ctx, _ => n_ctx };
         let max_draft = match &be { Backend::Gpu(m, _) => m.max_draft, _ => 1 };
         let pmin = std::env::var("NORMANDY_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.65);
         let im_start = tok.token_id("<|im_start|>");
-        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start, images: vec![] })
+        let host_budget = std::env::var("NORMANDY_CACHE_RAM_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192) << 20;
+        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start, images: vec![], host: vec![], host_budget })
     }
 
     pub fn backend_name(&self) -> String {
@@ -298,6 +313,26 @@ impl Engine {
         Ok(())
     }
 
+    /// device checkpoint -> host RAM cache (evicting the oldest entries beyond the budget)
+    fn save_host(&mut self, slot: usize) -> Result<(), String> {
+        let Some((keys, _)) = self.ckpt[slot].clone() else { return Ok(()) };
+        let Backend::Gpu(m, st) = &mut self.be else { return Ok(()) };
+        let t = std::time::Instant::now();
+        if let Some(h) = m.ckpt_to_host(st, slot)? {
+            let b = h.bytes();
+            if b > self.host_budget {
+                return Ok(());
+            }
+            self.host.retain(|(k, _)| *k != keys);
+            self.host.push((keys.clone(), h));
+            while self.host.iter().map(|(_, h)| h.bytes()).sum::<usize>() > self.host_budget {
+                self.host.remove(0);
+            }
+            eprintln!("[normandy] prompt cache: {} tokens -> RAM ({} MB, {:.0?})", keys.len(), b >> 20, t.elapsed());
+        }
+        Ok(())
+    }
+
     fn save_ckpt(&mut self, slot: usize, logits: Option<Vec<f32>>) -> Result<(), String> {
         match &mut self.be {
             Backend::Gpu(m, st) => m.save_prompt(st, slot)?,
@@ -344,8 +379,31 @@ impl Engine {
                 }
             }
         }
+        // the last turn's checkpoint is about to be lost (this request does not continue it, e.g. a background job
+        // between two chat turns): keep it in RAM
+        if let Some((t, _)) = &self.ckpt[CK_TURN] {
+            if t.len() >= 256 && !is_prefix(&prompt, t) && !self.host.iter().any(|(k, _)| k == t) {
+                self.save_host(CK_TURN)?;
+            }
+        }
+        // best reuse on the GPU vs. in RAM
+        let dev_best = if !self.tokens.is_empty() && is_prefix(&prompt, &self.tokens) { self.tokens.len() } else {
+            self.ckpt.iter().filter_map(|c| c.as_ref()).filter(|(t, _)| !t.is_empty() && is_prefix(&prompt, t)).map(|(t, _)| t.len()).max().unwrap_or(0)
+        };
+        let host_best = self.host.iter().enumerate().filter(|(_, (k, _))| is_prefix(&prompt, k)).max_by_key(|(_, (k, _))| k.len()).map(|(i, (k, _))| (i, k.len()));
         let mut cached = 0;
-        if !self.tokens.is_empty() && is_prefix(&prompt, &self.tokens) {
+        if let Some((hi, hl)) = host_best.filter(|&(_, hl)| hl > dev_best + 64) {
+            let entry = self.host.remove(hi);
+            let t = std::time::Instant::now();
+            if let Backend::Gpu(m, st) = &mut self.be {
+                m.host_to_state(st, &entry.1)?;
+            }
+            eprintln!("[normandy] prompt cache: {} tokens <- RAM ({:.0?})", hl, t.elapsed());
+            self.tokens = entry.0.clone();
+            self.ckpt = vec![None, None];
+            self.host.push(entry); // most recently used
+            cached = hl;
+        } else if !self.tokens.is_empty() && is_prefix(&prompt, &self.tokens) {
             cached = self.tokens.len();
         } else {
             let best = (0..self.ckpt.len())
