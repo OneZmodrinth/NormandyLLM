@@ -23,6 +23,13 @@ fn main() {
         std::process::exit(1)
     })));
     match a[1].as_str() {
+        "check" => match normandy::models::qwen35_gpu::supported(g) {
+            Ok(()) => println!("ok"),
+            Err(e) => {
+                println!("unsupported: {e}");
+                std::process::exit(3);
+            }
+        },
         "info" => {
             let mut keys: Vec<_> = g.kv.keys().collect();
             keys.sort();
@@ -92,6 +99,7 @@ fn main() {
         "gputest" => gputest(g),
         "verify-gpu" => verify_gpu(g, Path::new(&a[3])),
         "gpubench" => gpubench(g),
+        "bf16test" => bf16test(g),
         _ => usage(),
     }
 }
@@ -292,7 +300,7 @@ fn mmvq_name(t: normandy::quant::GType) -> Option<&'static str> {
     use normandy::quant::GType::*;
     Some(match t {
         IQ2_XXS => "mmvq_iq2_xxs", IQ2_XS => "mmvq_iq2_xs", IQ2_S => "mmvq_iq2_s", IQ3_XXS => "mmvq_iq3_xxs", IQ3_S => "mmvq_iq3_s",
-        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q6_K => "mmvq_q6_k",
+        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
         _ => return None,
     })
 }
@@ -588,5 +596,32 @@ fn serve_cmd(args: &[String]) {
     if let Err(e) = normandy::server::serve(engine, cfg) {
         eprintln!("[normandy] {e}");
         std::process::exit(1);
+    }
+}
+
+/// small BF16 matvec kernels against each other and the CPU (real alpha/beta tensors)
+fn bf16test(g: &'static Gguf) {
+    use normandy::cuda::{Arg, Device};
+    use normandy::linalg::Weight;
+    let mut dev = Device::open(0).unwrap();
+    let t = g.tensors.iter().find(|t| t.name.contains("ssm_alpha") || t.name.contains("ssm_beta")).expect("no bf16 tensor");
+    let w = Weight::from(g, t);
+    println!("{} {}x{} {:?}", t.name, w.rows, w.cols, w.ty.name());
+    let n = 37;
+    let x: Vec<f32> = (0..n * w.cols).map(|i| ((i * 7919) % 2003) as f32 / 1001.0 - 1.0).collect();
+    let wf = w.to_f32();
+    let mut yr = vec![0f32; n * w.rows];
+    for tt in 0..n { for r in 0..w.rows { yr[tt * w.rows + r] = (0..w.cols).map(|c| wf[r * w.cols + c] as f64 * x[tt * w.cols + c] as f64).sum::<f64>() as f32; } }
+    let wb = dev.upload(w.data).unwrap();
+    let xb = dev.upload_f32(&x).unwrap();
+    let yb = dev.alloc(n * w.rows * 4).unwrap();
+    for (k, grid) in [("mv_bf16_b", ((w.rows * n) as u32).div_ceil(8)), ("mv_bf16_t", (n as u32).div_ceil(16)), ("mv_bf16_t2", (n as u32).div_ceil(4))] {
+        dev.zero(&yb).unwrap();
+        dev.launch(k, grid, 256, 0, &[Arg::P(wb.ptr), Arg::I(w.rows as i32), Arg::I(w.cols as i32), Arg::P(xb.ptr), Arg::P(yb.ptr), Arg::I(n as i32)]).unwrap();
+        let mut y = vec![0f32; n * w.rows];
+        dev.read_f32(&yb, 0, &mut y).unwrap();
+        let num: f32 = y.iter().zip(&yr).map(|(a, b)| (a - b) * (a - b)).sum();
+        let den: f32 = yr.iter().map(|b| b * b).sum();
+        println!("{k:12} rel err {:.2e}", (num / den).sqrt());
     }
 }

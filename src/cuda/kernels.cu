@@ -56,6 +56,7 @@ template <int T> __device__ float vdot(const uint8_t* bq, int ib, const Q8& x, c
 #define T_IQ1_M 29
 #define T_Q2_K 10
 #define T_Q4_K 12
+#define T_Q5_K 13
 #define T_Q6_K 14
 
 // device layout of a block: PRE pad bytes + GGUF block + POST pad bytes (multiple of 4 bytes, fields 4-aligned)
@@ -191,6 +192,21 @@ template <> __device__ __forceinline__ float vdot<T_Q4_K>(const uint8_t* bq, int
     int s = 0;
 #pragma unroll
     for (int m = 0; m < 8; ++m) s = __dp4a((int)((ld32(qs + 4 * m) >> sh) & 0x0F0F0F0Fu), x.qs[m], s);
+    int sc, mn;
+    k4(bq + 4, ib, sc, mn);
+    return h2f(ld16(bq)) * sc * x.d * (float)s - h2f(ld16(bq + 2)) * mn * x.s;
+}
+
+// Q5_K: d, dmin, scales[12] (as Q4_K), qh[32] (bit ib of byte l = high bit of value l of sub-block ib), qs[128]
+__device__ __forceinline__ int q5k_dec4(const uint8_t* b, int ib, int q) {
+    uint32_t lo = (ld32(b + 48 + 32 * (ib >> 1) + 4 * q) >> (4 * (ib & 1))) & 0x0F0F0F0Fu;
+    uint32_t hi = ((ld32(b + 16 + 4 * q) >> ib) & 0x01010101u) << 4;
+    return (int)(lo | hi);
+}
+template <> __device__ __forceinline__ float vdot<T_Q5_K>(const uint8_t* bq, int ib, const Q8& x, const void* grid, const uint8_t* ksg) {
+    int s = 0;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) s = __dp4a(q5k_dec4(bq, ib, m), x.qs[m], s);
     int sc, mn;
     k4(bq + 4, ib, sc, mn);
     return h2f(ld16(bq)) * sc * x.d * (float)s - h2f(ld16(bq + 2)) * mn * x.s;
@@ -422,6 +438,22 @@ template <int NT> __device__ __forceinline__ void vdotn_q4_k(const uint8_t* bq, 
 #pragma unroll
     for (int t = 0; t < NT; ++t) r[t] += d * XD(t) * (float)s[t] - dm * XS(t);
 }
+template <int NT> __device__ __forceinline__ void vdotn_q5_k(const uint8_t* bq, int ib, const Q8* x, int xs, float* r, const void* grid, const uint8_t* ksg) {
+    int s[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) s[t] = 0;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        int w = q5k_dec4(bq, ib, m);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) s[t] = __dp4a(w, XQ(t, m), s[t]);
+    }
+    int sc, mn;
+    k4(bq + 4, ib, sc, mn);
+    float d = h2f(ld16(bq)) * sc, dm = h2f(ld16(bq + 2)) * mn;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) r[t] += d * XD(t) * (float)s[t] - dm * XS(t);
+}
 template <int NT> __device__ __forceinline__ void vdotn_q6_k(const uint8_t* bq, int ib, const Q8* x, int xs, float* r, const void* grid, const uint8_t* ksg) {
     int n = ib >> 2, part = ib & 3;
     const uint8_t* ql = bq + 64 * n + 32 * (part & 1);
@@ -500,6 +532,7 @@ VDN(T_IQ3_S, vdotn_iq3_s)
 VDN(T_IQ4_XS, vdotn_iq4_xs)
 VDN(T_Q2_K, vdotn_q2_k)
 VDN(T_Q4_K, vdotn_q4_k)
+VDN(T_Q5_K, vdotn_q5_k)
 VDN(T_Q6_K, vdotn_q6_k)
 VDN(T_IQ1_S, vdotn_iq1_s)
 VDN(T_IQ1_M, vdotn_iq1_m)
@@ -1464,6 +1497,9 @@ template <> __device__ __forceinline__ void scl<T_Q4_K>(const uint8_t* b, int ib
     d0 = d1 = h2f(ld16(b)) * sc;
     oall = -h2f(ld16(b + 2)) * mn;
 }
+template <> __device__ __forceinline__ int dec4<T_Q5_K>(const uint8_t* b, int ib, int q, const void* grid, const uint8_t* ksg) {
+    return q5k_dec4(b, ib, q);
+}
 template <> __device__ __forceinline__ int dec4<T_Q6_K>(const uint8_t* b, int ib, int q, const void* grid, const uint8_t* ksg) {
     int n = ib >> 2, part = ib & 3;
     uint32_t vl = (ld32(b + 64 * n + 32 * (part & 1) + 4 * q) >> (4 * (part >> 1))) & 0x0F0F0F0Fu;
@@ -1559,6 +1595,7 @@ template <> struct F4<T_IQ2_S> { static const bool per16 = true, mins = false, i
 template <> struct F4<T_Q6_K> { static const bool per16 = true, mins = false, iq1 = false; };
 template <> struct F4<T_Q2_K> { static const bool per16 = true, mins = true, iq1 = false; };
 template <> struct F4<T_Q4_K> { static const bool per16 = false, mins = true, iq1 = false; };
+template <> struct F4<T_Q5_K> { static const bool per16 = false, mins = true, iq1 = false; };
 template <> struct F4<T_IQ1_S> { static const bool per16 = false, mins = false, iq1 = true; };
 template <> struct F4<T_IQ1_M> { static const bool per16 = true, mins = false, iq1 = true; };
 
@@ -1587,6 +1624,7 @@ template <int T> __device__ __forceinline__ void blk4(const uint8_t* b, float& d
 }
 template <> __device__ __forceinline__ void blk4<T_Q2_K>(const uint8_t* b, float& d, float& dmin) { d = h2f(ld16(b + 80)); dmin = h2f(ld16(b + 82)); }
 template <> __device__ __forceinline__ void blk4<T_Q4_K>(const uint8_t* b, float& d, float& dmin) { d = h2f(ld16(b)); dmin = h2f(ld16(b + 2)); }
+template <> __device__ __forceinline__ void blk4<T_Q5_K>(const uint8_t* b, float& d, float& dmin) { d = h2f(ld16(b)); dmin = h2f(ld16(b + 2)); }
 template <> __device__ __forceinline__ void blk4<T_Q6_K>(const uint8_t* b, float& d, float& dmin) { d = h2f(ld16(b + 208)); dmin = 0.f; }
 template <> __device__ __forceinline__ void blk4<T_IQ1_M>(const uint8_t* b, float& d, float& dmin) {
     uint16_t sc0 = ld16(b + 48), sc1 = ld16(b + 50), sc2 = ld16(b + 52), sc3 = ld16(b + 54);
@@ -1609,6 +1647,11 @@ template <> __device__ __forceinline__ void isc<T_Q2_K>(const uint8_t* b, int ib
     s0 = c0 & 15; s1 = c1 & 15; m0 = c0 >> 4; m1 = c1 >> 4;
 }
 template <> __device__ __forceinline__ void isc<T_Q4_K>(const uint8_t* b, int ib, int& s0, int& s1, int& m0, int& m1) {
+    int sc, mn;
+    k4(b + 4, ib, sc, mn);
+    s0 = s1 = sc; m0 = m1 = mn;
+}
+template <> __device__ __forceinline__ void isc<T_Q5_K>(const uint8_t* b, int ib, int& s0, int& s1, int& m0, int& m1) {
     int sc, mn;
     k4(b + 4, ib, sc, mn);
     s0 = s1 = sc; m0 = m1 = mn;
@@ -1761,6 +1804,7 @@ MMQV4(iq1_s, T_IQ1_S, 50)
 MMQV4(iq1_m, T_IQ1_M, 56)
 MMQV4(q2_k, T_Q2_K, 84)
 MMQV4(q4_k, T_Q4_K, 144)
+MMQV4(q5_k, T_Q5_K, 176)
 MMQV4(q6_k, T_Q6_K, 210)
 
 // ===================================================================================== batched small matvecs
@@ -1949,20 +1993,32 @@ template <int Q, int G> __device__ __forceinline__ void attn_mma_t(const float* 
     __syncthreads();
     for (int k0 = 0; k0 < kend; k0 += FM_BK) {
         for (int i = tid; i < FM_BK * 32; i += NT) {
-            int j = i >> 5, g8 = i & 31;
-            int p = k0 + j;
-            float f[8], v[8];
-            if (p < kend) {
-                KV<Q>::load8(kc + (size_t)p * rs + kvh * KV<Q>::RB, g8, f);
-                KV<Q>::load8(vc + (size_t)p * rs + kvh * KV<Q>::RB, g8, v);
-            } else {
+            // K: lanes along a row (coalesced reads, 16-byte smem stores)
+            {
+                int j = i >> 5, g8 = i & 31;
+                int p = k0 + j;
+                float f[8];
+                if (p < kend) KV<Q>::load8(kc + (size_t)p * rs + kvh * KV<Q>::RB, g8, f);
+                else {
 #pragma unroll
-                for (int e = 0; e < 8; ++e) { f[e] = 0.f; v[e] = 0.f; }
+                    for (int e = 0; e < 8; ++e) f[e] = 0.f;
+                }
+                uint4 w; w.x = pack_h2(f[0], f[1]); w.y = pack_h2(f[2], f[3]); w.z = pack_h2(f[4], f[5]); w.w = pack_h2(f[6], f[7]);
+                *(uint4*)(Ks + j * FM_QS + 8 * g8) = w;
             }
-            uint4 w; w.x = pack_h2(f[0], f[1]); w.y = pack_h2(f[2], f[3]); w.z = pack_h2(f[4], f[5]); w.w = pack_h2(f[6], f[7]);
-            *(uint4*)(Ks + j * FM_QS + 8 * g8) = w;
+            // V (stored transposed): lanes along the positions, so the 2-byte stores of a warp hit distinct banks
+            {
+                int j = i & 31, g8 = i >> 5;
+                int p = k0 + j;
+                float v[8];
+                if (p < kend) KV<Q>::load8(vc + (size_t)p * rs + kvh * KV<Q>::RB, g8, v);
+                else {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) Vt[(8 * g8 + e) * FM_VS + j] = f2h(v[e]);
+                    for (int e = 0; e < 8; ++e) v[e] = 0.f;
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) Vt[(8 * g8 + e) * FM_VS + j] = f2h(v[e]);
+            }
         }
         __syncthreads();
         float sc[4][4];
@@ -2258,6 +2314,59 @@ extern "C" __global__ void mv_bf16_t(const uint16_t* W, int rows, int cols, cons
 }
 
 
+// small BF16 matrices (rows <= 64, e.g. the 48-row DeltaNet alpha/beta projections) for many tokens:
+// block = 4 tokens, warp w = rows w, w+8, ..; lane = 8 consecutive columns per 256-column chunk (x in registers)
+extern "C" __global__ void __launch_bounds__(256) mv_bf16_t2(const uint16_t* W, int rows, int cols, const float* x, float* y, int n) {
+    constexpr int TB = 4, RW = 8;
+    int t0 = blockIdx.x * TB;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float acc[RW][TB];
+#pragma unroll
+    for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int t = 0; t < TB; ++t) acc[r][t] = 0.f;
+    for (int c0 = 8 * lane; c0 < cols; c0 += 256) {
+        float xv[TB][8];
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+            if (t0 + t < n) {
+                const float4* xp = (const float4*)(x + (size_t)(t0 + t) * cols + c0);
+                float4 a = xp[0], b = xp[1];
+                xv[t][0] = a.x; xv[t][1] = a.y; xv[t][2] = a.z; xv[t][3] = a.w; xv[t][4] = b.x; xv[t][5] = b.y; xv[t][6] = b.z; xv[t][7] = b.w;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) xv[t][e] = 0.f;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            int row = warp + 8 * r;
+            if (row < rows) {
+                uint4 w = *(const uint4*)(W + (size_t)row * cols + c0);
+                float wf[8];
+                wf[0] = __uint_as_float(w.x << 16); wf[1] = __uint_as_float(w.x & 0xffff0000u);
+                wf[2] = __uint_as_float(w.y << 16); wf[3] = __uint_as_float(w.y & 0xffff0000u);
+                wf[4] = __uint_as_float(w.z << 16); wf[5] = __uint_as_float(w.z & 0xffff0000u);
+                wf[6] = __uint_as_float(w.w << 16); wf[7] = __uint_as_float(w.w & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < TB; ++t)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[r][t] += wf[e] * xv[t][e];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        int row = warp + 8 * r;
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+            float v = acc[r][t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            if (lane == 0 && row < rows && t0 + t < n) y[(size_t)(t0 + t) * rows + row] = v;
+        }
+    }
+}
+
 #define MMVQ(name, T, BB) \
     extern "C" __global__ void mmvq_##name(const uint8_t* W, int rows, int nb, const Q8* x, float* y, int n) { mmvq<T, BB, 8>(W, rows, nb, x, y, n); } \
     extern "C" __global__ void mmvq1_##name(const uint8_t* W, int rows, int nb, const Q8* x, float* y, int n) { mmvq_s<T, BB, 1>(W, rows, nb, x, y); } \
@@ -2281,4 +2390,5 @@ MMVQ(iq1_s, T_IQ1_S, 50)
 MMVQ(iq1_m, T_IQ1_M, 56)
 MMVQ(q2_k, T_Q2_K, 84)
 MMVQ(q4_k, T_Q4_K, 144)
+MMVQ(q5_k, T_Q5_K, 176)
 MMVQ(q6_k, T_Q6_K, 210)

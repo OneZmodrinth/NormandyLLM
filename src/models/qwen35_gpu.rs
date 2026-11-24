@@ -121,11 +121,22 @@ pub struct GpuState {
     ps_meta: Option<(usize, usize, bool)>, // pos, mtp_pos, h_pending
 }
 
+/// Can this model run on the GPU backend? (architecture + a kernel for every matrix type)
+pub fn supported(g: &Gguf) -> Result<(), String> {
+    Config::from_gguf(g)?;
+    for t in &g.tensors {
+        if t.dims.len() >= 2 && t.dims[1] > 1 && (t.name.starts_with("blk.") || t.name == "output.weight") {
+            kname(t.ty).map_err(|e| format!("{}: {e}", t.name))?;
+        }
+    }
+    Ok(())
+}
+
 fn kname(t: GType) -> Result<&'static str, String> {
     use GType::*;
     Ok(match t {
         IQ2_XXS => "mmvq_iq2_xxs", IQ2_XS => "mmvq_iq2_xs", IQ2_S => "mmvq_iq2_s", IQ3_XXS => "mmvq_iq3_xxs", IQ3_S => "mmvq_iq3_s",
-        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q6_K => "mmvq_q6_k",
+        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
         BF16 => "mv_bf16", F32 => "mv_f32",
         t => return Err(format!("no GPU kernel for {} yet", t.name())),
     })
@@ -438,7 +449,7 @@ impl GpuModel {
         let args = [Arg::P(w.buf.ptr), Arg::I(w.rows as i32), Arg::I((w.cols / 256) as i32), Arg::P(q8), Arg::P(y), Arg::I(n as i32)];
         let fargs = [Arg::P(w.buf.ptr), Arg::I(w.rows as i32), Arg::I(w.cols as i32), Arg::P(x), Arg::P(y), Arg::I(n as i32)];
         match w.ty {
-            GType::BF16 if n >= 32 && w.rows <= 64 && w.cols % 128 == 0 => d.launch("mv_bf16_t", (n as u32).div_ceil(16), 256, 0, &fargs),
+            GType::BF16 if n >= 8 && w.rows <= 64 && w.cols % 256 == 0 && std::env::var("NORMANDY_OLD_BF16").is_err() => d.launch("mv_bf16_t2", (n as u32).div_ceil(4), 256, 0, &fargs),
             GType::BF16 if n > 1 => d.launch("mv_bf16_b", ((w.rows * n) as u32).div_ceil(8), 256, 0, &fargs),
             GType::BF16 | GType::F32 => d.launch(name, (w.rows as u32).div_ceil(4), 128, 0, &fargs),
             _ if n <= 4 && std::env::var("NORMANDY_OLD_MMVQ").is_err() => {
