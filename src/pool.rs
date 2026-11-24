@@ -94,15 +94,22 @@ impl Pool {
     }
 }
 
+fn spin_us() -> u128 {
+    static S: OnceLock<u128> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("NORMANDY_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(3000))
+}
+
 fn worker(sh: Arc<Shared>) {
     let mut seen = 0usize;
     loop {
         // spin a little, then sleep until the next job
+        // spin for a few ms (decode alternates GPU work and short CPU jobs: waking parked threads costs more), then park
+        let t0 = std::time::Instant::now();
         let mut spins = 0u32;
         while sh.epoch.load(Ordering::Acquire) == seen {
-            if spins < 20_000 {
+            spins = spins.wrapping_add(1);
+            if spins % 1024 != 0 || t0.elapsed().as_micros() < spin_us() {
                 std::hint::spin_loop();
-                spins += 1;
             } else {
                 let l = sh.cv_lock.lock().unwrap();
                 if sh.epoch.load(Ordering::Acquire) == seen {

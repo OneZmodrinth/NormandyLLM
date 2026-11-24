@@ -38,14 +38,19 @@ enum Mixer {
     Attn { q: DW, k: DW, v: DW, q_norm: Buf, k_norm: Buf, o: DW },
 }
 
+enum Ffn {
+    Dense { gate: DW, up: DW, down: DW },
+    /// mixture of experts (+ sigmoid-gated shared expert); the routed experts live on the layer's GPU or, when the
+    /// VRAM is full, in host memory (computed on the CPU)
+    Moe { router: DW, sh_inp: DW, sh_gate: DW, sh_up: DW, sh_down: DW, gpu: Option<(DW, DW, DW)>, cpu: Option<(Weight, Weight, Weight)> },
+}
+
 struct Layer {
     dev: usize,
     attn_norm: Buf,
     post_norm: Buf,
     mixer: Mixer,
-    gate: DW,
-    up: DW,
-    down: DW,
+    ffn: Ffn,
 }
 
 /// the MTP ("nextn") block: [RMSNorm(emb(t+1)) | RMSNorm(h_t)] -> eh_proj -> attention block -> head norm -> LM head
@@ -81,6 +86,24 @@ struct Scratch {
     aml: Buf,
     /// per-row M-RoPE positions (t, h, w) of the current chunk (image rows)
     pos3: Buf,
+    /// MoE: router logits, shared-expert gate, top-k ids / weights, sort tables, expert activations
+    moe: Option<MoeScratch>,
+}
+
+struct MoeScratch {
+    logits: Buf,
+    sg: Buf,
+    ids: Buf,
+    wts: Buf,
+    seg: Buf,
+    tok_of: Buf,
+    e_of: Buf,
+    pos_of: Buf,
+    xq: Buf,
+    g: Buf,
+    u: Buf,
+    hq: Buf,
+    d: Buf,
 }
 
 pub struct GpuModel {
@@ -207,6 +230,11 @@ fn top1_prob(x: &[f32]) -> (u32, f32) {
     (best as u32, 1.0 / sum)
 }
 
+fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("NORMANDY_TRACE").is_ok())
+}
+
 /// bytes of one cache row (one position, one kv head)
 fn kv_row_bytes(q8: bool, hd: usize) -> usize {
     if q8 { hd + hd / 32 * 2 } else { hd * 2 }
@@ -234,8 +262,14 @@ impl GpuModel {
         }
         let devs: Vec<Device> = (0..n as i32).map(Device::open).collect::<Result<_, _>>()?;
         let w = |nm: &str| g.tensor(nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
-        let blk_bytes = |il: usize| -> usize { g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}."))).map(|t| t.nbytes()).sum() };
-        let layer_bytes: Vec<usize> = (0..cfg.n_layer).map(blk_bytes).collect();
+        let is_exp = |n: &str| n.ends_with("_exps.weight");
+        let blk_bytes = |il: usize| -> usize { g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && !is_exp(&t.name)).map(|t| t.nbytes()).sum() };
+        let exp_bytes: Vec<usize> = (0..cfg.n_layer)
+            .map(|il| g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && is_exp(&t.name)).map(|t| t.nbytes()).sum()).collect();
+        let moe = cfg.n_expert > 0;
+        // per-token work of a layer: its dense weights + the active share of its experts
+        let layer_bytes: Vec<usize> = (0..cfg.n_layer)
+            .map(|il| blk_bytes(il) + if moe { exp_bytes[il] * cfg.n_expert_used / cfg.n_expert } else { 0 }).collect();
         let has_mtp = g.tensor(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer)).is_some() && std::env::var("NORMANDY_NO_MTP").is_err();
         let out_bytes = w("output.weight").map(|x| x.data.len()).unwrap_or(0);
         let kv_q8 = cfg.head_dim == 256 && std::env::var("NORMANDY_KV").map(|v| v != "f16").unwrap_or(true);
@@ -255,7 +289,7 @@ impl GpuModel {
             budget[0] -= wb(blk_bytes(cfg.n_layer)) as isize;
         }
         // weights + recurrent state per layer (the KV cache is sized afterwards from what is left)
-        let need: Vec<usize> = (0..cfg.n_layer).map(|il| wb(layer_bytes[il]) + if cfg.is_recurrent(il) { state_per_layer } else { 0 }).collect();
+        let mut need: Vec<usize> = (0..cfg.n_layer).map(|il| wb(blk_bytes(il)) + if cfg.is_recurrent(il) { state_per_layer } else { 0 }).collect();
         let total: usize = need.iter().sum();
         let free_total: isize = budget.iter().sum();
         if (total as isize) > free_total {
@@ -296,6 +330,40 @@ impl GpuModel {
                 load -= need[il] as isize;
             }
         }
+        // MoE: routed experts on the layer's GPU while there is room next to the dense weights and a KV cache for
+        // NORMANDY_MOE_MIN_CTX tokens (default 65536); the rest stay in host memory
+        let mut exp_gpu = vec![false; cfg.n_layer];
+        if moe {
+            // memory decides here (only k of E experts are read per token): fill the GPUs in order with whole layers
+            // (dense part + experts + KV for NORMANDY_MOE_MIN_CTX tokens); the remaining layers keep their experts in
+            // host memory and put their small dense part where there is room
+            let min_ctx = std::env::var("NORMANDY_MOE_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(65536usize).min(max_ctx);
+            let cpu_only = std::env::var("NORMANDY_MOE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let kv_l = |il: usize| if cfg.is_recurrent(il) { 0 } else { kv_per_tok * min_ctx };
+            let mut used: Vec<isize> = vec![64 << 20; devs.len()];
+            if has_mtp {
+                used[0] += (kv_per_tok * min_ctx) as isize;
+            }
+            let mut d = 0;
+            for il in 0..cfg.n_layer {
+                let full = (need[il] + wb(exp_bytes[il]) + kv_l(il)) as isize;
+                while d < devs.len() && used[d] + full > budget[d] {
+                    d += 1;
+                }
+                if d < devs.len() && il + cpu_only < cfg.n_layer {
+                    assign[il] = d;
+                    used[d] += full;
+                    exp_gpu[il] = true;
+                    need[il] += wb(exp_bytes[il]);
+                } else {
+                    let dd = (0..devs.len()).max_by_key(|&x| budget[x] - used[x]).unwrap();
+                    assign[il] = dd;
+                    used[dd] += (need[il] + kv_l(il)) as isize;
+                }
+            }
+            let ng = exp_gpu.iter().filter(|&&x| x).count();
+            eprintln!("[normandy] experts: {ng} of {} layers on the GPUs, {} in host memory", cfg.n_layer, cfg.n_layer - ng);
+        }
         // context: as requested if it fits next to the weights on every device, else the largest that does
         let mut max_ctx = max_ctx;
         // (tokens that fit, bottleneck device) for a layer assignment
@@ -317,7 +385,7 @@ impl GpuModel {
         let (mut fit, mut bott) = fit_of(&assign);
         // the requested context does not fit next to the bandwidth-balanced split: shift layers away from the
         // bottleneck device (a little slower decode, but the full context) as long as that helps
-        while fit < max_ctx && forced.is_none() {
+        while fit < max_ctx && forced.is_none() && !moe {
             let mut a2 = assign.clone();
             let moved = if bott + 1 < devs.len() {
                 // move the bottleneck's last layer to the next device
@@ -375,14 +443,27 @@ impl GpuModel {
                     o: up(dev, w(&p("attn_output.weight"))?)?,
                 }
             };
+            let ffn = if g.tensor(&p("ffn_gate_inp.weight")).is_some() {
+                let on_gpu = exp_gpu.get(il).copied().unwrap_or(true);
+                let (ge, ue, de) = (w(&p("ffn_gate_exps.weight"))?, w(&p("ffn_up_exps.weight"))?, w(&p("ffn_down_exps.weight"))?);
+                Ffn::Moe {
+                    router: up(dev, w(&p("ffn_gate_inp.weight"))?)?,
+                    sh_inp: up(dev, w(&p("ffn_gate_inp_shexp.weight"))?)?,
+                    sh_gate: up(dev, w(&p("ffn_gate_shexp.weight"))?)?,
+                    sh_up: up(dev, w(&p("ffn_up_shexp.weight"))?)?,
+                    sh_down: up(dev, w(&p("ffn_down_shexp.weight"))?)?,
+                    gpu: if on_gpu { Some((up(dev, ge)?, up(dev, ue)?, up(dev, de)?)) } else { None },
+                    cpu: if on_gpu { None } else { Some((ge, ue, de)) },
+                }
+            } else {
+                Ffn::Dense { gate: up(dev, w(&p("ffn_gate.weight"))?)?, up: up(dev, w(&p("ffn_up.weight"))?)?, down: up(dev, w(&p("ffn_down.weight"))?)? }
+            };
             Ok(Layer {
                 dev: dv,
                 attn_norm: upf(dev, &p("attn_norm.weight"))?,
                 post_norm: upf(dev, &p("post_attention_norm.weight"))?,
                 mixer,
-                gate: up(dev, w(&p("ffn_gate.weight"))?)?,
-                up: up(dev, w(&p("ffn_up.weight"))?)?,
-                down: up(dev, w(&p("ffn_down.weight"))?)?,
+                ffn,
             })
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -403,16 +484,22 @@ impl GpuModel {
             None
         };
         let c = CHUNK;
-        let maxcols = cfg.n_ff.max(cfg.conv_ch()).max(2 * cfg.n_embd);
+        let ff = cfg.n_ff.max(cfg.n_ff_shexp);
+        let maxcols = ff.max(cfg.conv_ch()).max(2 * cfg.n_embd);
         let scratch = devs.iter().map(|d| -> Result<Scratch, String> {
             let f = |n: usize| d.alloc(n * 4);
             Ok(Scratch {
                 x: f(c * cfg.n_embd)?, h: f(c * cfg.n_embd)?, mix: f(c * cfg.n_embd)?, q8: d.alloc(c * maxcols / 32 * 40)?,
-                g: f(c * cfg.n_ff)?, u: f(c * cfg.n_ff)?, qkv: f(c * cfg.conv_ch())?, conv: f(c * cfg.conv_ch())?,
+                g: f(c * ff)?, u: f(c * ff)?, qkv: f(c * cfg.conv_ch())?, conv: f(c * cfg.conv_ch())?,
                 z: f(c * cfg.d_inner)?, beta: f(c * cfg.v_heads)?, alpha: f(c * cfg.v_heads)?, o: f(c * cfg.d_inner)?,
                 qg: f(c * cfg.n_head * cfg.head_dim * 2)?, k: f(c * cfg.n_head_kv * cfg.head_dim)?, v: f(c * cfg.n_head_kv * cfg.head_dim)?,
                 q: f(c * cfg.n_head * cfg.head_dim)?, gate: f(c * cfg.n_head * cfg.head_dim)?,
                 apart: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * cfg.head_dim)?, aml: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * 2)?, pos3: f(c * 3)?,
+                moe: if moe {
+                    let (nk, e, fe, dd) = (c * cfg.n_expert_used, cfg.n_expert, cfg.n_ff_exp, cfg.n_embd);
+                    Some(MoeScratch { logits: f(c * e)?, sg: f(c)?, ids: f(nk)?, wts: f(nk)?, seg: f(e + 1)?, tok_of: f(nk)?, e_of: f(nk)?, pos_of: f(nk)?,
+                                      xq: d.alloc(c * dd / 32 * 40)?, g: f(nk * fe)?, u: f(nk * fe)?, hq: d.alloc(nk * fe / 32 * 40)?, d: f(nk * dd)? })
+                } else { None },
             })
         }).collect::<Result<Vec<_>, _>>()?;
         let d0 = &devs[0];
@@ -423,6 +510,26 @@ impl GpuModel {
         let (hn, me, mh, mc) = (d0.alloc(rows)?, d0.alloc(rows)?, d0.alloc(rows)?, d0.alloc(2 * rows)?);
         let split: Vec<String> = (0..devs.len()).map(|d| format!("{}: {} layers", devs[d].name, assign.iter().filter(|&&a| a == d).count())).collect();
         eprintln!("[normandy] GPU split: {}{}", split.join(", "), if mtp.is_some() { " + MTP head" } else { "" });
+        // large-shared-memory kernels: opt in now, not on their first launch (which could wait for a running kernel)
+        let mut big_smem: Vec<String> = vec![];
+        for q in ["q8", "f16"] {
+            for gg in [2, 4, 6, 8] {
+                big_smem.push(format!("attn_dec2_{q}_g{gg}"));
+                big_smem.push(format!("attn_mma_{q}_g{gg}"));
+            }
+            big_smem.push(format!("attn_flash_{q}"));
+        }
+        for t in g.tensors.iter().map(|t| t.ty).collect::<std::collections::HashSet<_>>() {
+            if let Ok(k) = kname(t) {
+                for p in ["mmv4_", "mmvq1_", "mmvq2_", "mmvq3_", "mmvq4_"] {
+                    big_smem.push(k.replacen("mmvq_", p, 1));
+                }
+            }
+        }
+        let mut devs = devs;
+        for d in devs.iter_mut() {
+            d.preset_smem(&big_smem);
+        }
         let vision = match mmproj {
             Some(mm) => {
                 let v = crate::models::vision::Vision::load(mm, &devs[0])?;
@@ -490,7 +597,8 @@ impl GpuModel {
         let c = &self.cfg;
         Config { n_layer: c.n_layer, n_embd: c.n_embd, n_ff: c.n_ff, n_head: c.n_head, n_head_kv: c.n_head_kv, head_dim: c.head_dim,
                  n_rot: c.n_rot, rope_base: c.rope_base, eps: c.eps, attn_interval: c.attn_interval, d_conv: c.d_conv, d_inner: c.d_inner,
-                 k_dim: c.k_dim, k_heads: c.k_heads, v_heads: c.v_heads, n_vocab: c.n_vocab, rope_sections: c.rope_sections }
+                 k_dim: c.k_dim, k_heads: c.k_heads, v_heads: c.v_heads, n_vocab: c.n_vocab, rope_sections: c.rope_sections,
+                 n_expert: c.n_expert, n_expert_used: c.n_expert_used, n_ff_exp: c.n_ff_exp, n_ff_shexp: c.n_ff_shexp }
     }
 
     /// quantize `n` rows of `x` (cols each) into the device's activation scratch
@@ -616,7 +724,14 @@ impl GpuModel {
                                           st.ssm_snap[il].as_ref().map(|b| b.ptr));
             let snaps = if snap { (csn.unwrap_or(0), ssn.unwrap_or(0)) } else { (0, 0) };
             self.snap_n = n - 1;
+            let tl = std::time::Instant::now();
             self.layer(unsafe { &*l }, n, st.pos, kv, cs.zip(ss), snaps)?;
+            if trace() {
+                self.devs[ld].sync()?;
+            }
+            if trace() && tl.elapsed().as_millis() > 100 {
+                eprintln!("[trace] layer {il} (n={n}, pos={}) took {:.0?}", st.pos, tl.elapsed());
+            }
             if self.taps.is_some() {
                 self.flush(cur, n)?;
                 let mut v = vec![0f32; n * d];
@@ -641,7 +756,11 @@ impl GpuModel {
             let (outw, lg) = (&self.output as *const DW, self.logits.ptr);
             self.mv(0, unsafe { &*outw }, row0, n_logits, lg)?;
             logits = vec![0f32; n_logits * c.n_vocab];
+            let tl = std::time::Instant::now();
             self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+            if trace() && tl.elapsed().as_millis() > 100 {
+                eprintln!("[trace] logits download (n={n}) took {:.0?}", tl.elapsed());
+            }
         }
         // MTP catch-up: every hidden row whose next input is known fills the MTP KV cache
         if let Some(e) = e_rows {
@@ -738,9 +857,10 @@ impl GpuModel {
                     Arg::P(p3), Arg::I(c.rope_sections[0]), Arg::I(c.rope_sections[1]), Arg::I(c.rope_sections[2])])?;
                 let g = nh / nkv;
                 if n > MAX_LOGITS && hd == 256 && matches!(g, 4 | 6 | 8) && std::env::var("NORMANDY_OLD_FA").is_err() {
-                    let smem = (((16 * g + 32) * 264 + 256 * 40) * 2) as u32;
+                    let bq = if g == 8 { 8 } else { 16 };
+                    let smem = (((bq * g + 32) * 264 + 256 * 40) * 2) as u32;
                     let name = format!("attn_mma_{}_g{g}", if kv_q8 { "q8" } else { "f16" });
-                    dev.launch2(&name, (nkv as u32, (n as u32).div_ceil(16)), 32 * g as u32, smem, &[Arg::P(s.q.ptr), Arg::P(kc), Arg::P(vc), Arg::P(s.gate.ptr),
+                    dev.launch2(&name, (nkv as u32, (n as u32).div_ceil(bq as u32)), (2 * bq * g) as u32, smem, &[Arg::P(s.q.ptr), Arg::P(kc), Arg::P(vc), Arg::P(s.gate.ptr),
                         Arg::P(s.o.ptr), Arg::I(nh as i32), Arg::I(nkv as i32), Arg::I(n as i32), Arg::I(pos as i32), Arg::F(1.0 / (hd as f32).sqrt())])?;
                 } else if n > MAX_LOGITS && hd == 256 && g == 6 {
                     let smem = ((48 * 256 + 32 * 257 + 48 * 32 + 3 * 48) * 4) as u32;
@@ -767,13 +887,85 @@ impl GpuModel {
                 self.mv(dv, o, s.o.ptr, n, s.mix.ptr)?;
             }
         }
-        self.add_norm_q(dv, n, true, l.post_norm.ptr, false)?;
-        self.mv(dv, &l.gate, s.h.ptr, n, s.g.ptr)?;
-        self.mv(dv, &l.up, s.h.ptr, n, s.u.ptr)?;
-        let nf = (n * c.n_ff) as u32;
-        self.devs[dv].launch("silu_mul_q", (nf / 256).div_ceil(8), 256, 0, &[Arg::P(s.g.ptr), Arg::P(s.u.ptr), Arg::P(s.q8.ptr), Arg::I(nf as i32), q8k])?;
-        self.mv(dv, &l.down, s.g.ptr, n, s.mix.ptr)?;
+        match &l.ffn {
+            Ffn::Dense { gate, up, down } => {
+                self.add_norm_q(dv, n, true, l.post_norm.ptr, false)?;
+                self.mv(dv, gate, s.h.ptr, n, s.g.ptr)?;
+                self.mv(dv, up, s.h.ptr, n, s.u.ptr)?;
+                let nf = (n * c.n_ff) as u32;
+                self.devs[dv].launch("silu_mul_q", (nf / 256).div_ceil(8), 256, 0, &[Arg::P(s.g.ptr), Arg::P(s.u.ptr), Arg::P(s.q8.ptr), Arg::I(nf as i32), q8k])?;
+                self.mv(dv, down, s.g.ptr, n, s.mix.ptr)?;
+            }
+            Ffn::Moe { .. } => self.moe_ffn(l, n)?,
+        }
         self.pending = true;
+        Ok(())
+    }
+
+    /// MoE FFN on the post-attention norm of x (n rows): routed experts (GPU or CPU) + gated shared expert -> mix
+    fn moe_ffn(&mut self, l: &Layer, n: usize) -> Result<(), String> {
+        let Ffn::Moe { router, sh_inp, sh_gate, sh_up, sh_down, gpu, cpu } = &l.ffn else { unreachable!() };
+        let c = self.cfg_clone();
+        let dv = l.dev;
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let ms = s.moe.as_ref().unwrap();
+        let (d, k, e, fe) = (c.n_embd, c.n_expert_used, c.n_expert, c.n_ff_exp);
+        let nk = n * k;
+        let q8k = Arg::I(big(n) as i32);
+        // h = RMSNorm(x) (f32, kept) + its quantized form for the shared expert
+        self.add_norm_q(dv, n, true, l.post_norm.ptr, true)?;
+        self.mv(dv, router, s.h.ptr, n, ms.logits.ptr)?;
+        self.mv(dv, sh_inp, s.h.ptr, n, ms.sg.ptr)?;
+        // shared expert -> mix
+        self.mv(dv, sh_gate, s.h.ptr, n, s.g.ptr)?;
+        self.mv(dv, sh_up, s.h.ptr, n, s.u.ptr)?;
+        let nf = (n * c.n_ff_shexp) as u32;
+        self.devs[dv].launch("silu_mul_q", (nf / 256).div_ceil(8), 256, 0, &[Arg::P(s.g.ptr), Arg::P(s.u.ptr), Arg::P(s.q8.ptr), Arg::I(nf as i32), q8k])?;
+        self.mv(dv, sh_down, s.g.ptr, n, s.mix.ptr)?;
+        // routing
+        let dev = &mut self.devs[dv];
+        dev.launch("moe_route", n as u32, (e as u32).div_ceil(32) * 32, 0, &[Arg::P(ms.logits.ptr), Arg::I(e as i32), Arg::I(k as i32), Arg::P(ms.ids.ptr), Arg::P(ms.wts.ptr)])?;
+        if let Some((ge, ue, de)) = gpu {
+            dev.launch("moe_sort", 1, 1024, 0, &[Arg::P(ms.ids.ptr), Arg::I(nk as i32), Arg::I(k as i32), Arg::I(e as i32), Arg::P(ms.seg.ptr),
+                Arg::P(ms.tok_of.ptr), Arg::P(ms.e_of.ptr), Arg::P(ms.pos_of.ptr)])?;
+            let nbx = (n * d / 32) as u32;
+            dev.launch("quantize_q8", nbx.div_ceil(8), 256, 0, &[Arg::P(s.h.ptr), Arg::P(ms.xq.ptr), Arg::I(nbx as i32)])?;
+            let mmv = |dev: &mut Device, w: &DW, rows_e: usize, xmap: u64, x: u64, y: u64| -> Result<(), String> {
+                let name = kname(w.ty)?.replacen("mmvq_", "moe_mv_", 1);
+                let estride = (rows_e * w.cols / w.ty.block_elems() * crate::cuda::padded_block_bytes(w.ty)) as u64;
+                dev.launch2(&name, ((rows_e as u32).div_ceil(16), nk as u32), 256, 0, &[Arg::P(w.buf.ptr), Arg::I(rows_e as i32), Arg::I((w.cols / 256) as i32),
+                    Arg::P(estride), Arg::P(ms.seg.ptr), Arg::P(ms.e_of.ptr), Arg::P(xmap), Arg::P(x), Arg::P(y)])
+            };
+            mmv(dev, ge, fe, ms.tok_of.ptr, ms.xq.ptr, ms.g.ptr)?;
+            mmv(dev, ue, fe, ms.tok_of.ptr, ms.xq.ptr, ms.u.ptr)?;
+            let nf = (nk * fe) as u32;
+            dev.launch("silu_mul_q", (nf / 256).div_ceil(8), 256, 0, &[Arg::P(ms.g.ptr), Arg::P(ms.u.ptr), Arg::P(ms.hq.ptr), Arg::I(nf as i32), Arg::I(0)])?;
+            mmv(dev, de, d, 0, ms.hq.ptr, ms.d.ptr)?;
+            dev.launch("moe_combine", n as u32, 256, 0, &[Arg::P(ms.d.ptr), Arg::P(ms.wts.ptr), Arg::P(ms.pos_of.ptr), Arg::P(s.mix.ptr), Arg::P(ms.sg.ptr),
+                Arg::P(s.mix.ptr), Arg::I(k as i32), Arg::I(d as i32)])?;
+        } else if let Some((ge, ue, de)) = cpu {
+            // experts in host memory: h and the routing to the CPU, the combined expert output back
+            let mut h = vec![0f32; n * d];
+            {
+                let _p = crate::prof::scope("moe: wait for GPU + h to host");
+                dev.read_f32(&s.h, 0, &mut h)?;
+            }
+            let mut idf = vec![0f32; nk];
+            dev.read_f32(&ms.ids, 0, &mut idf)?;
+            let ids: Vec<usize> = idf.iter().map(|v| v.to_bits() as usize).collect();
+            let mut wts = vec![0f32; nk];
+            dev.read_f32(&ms.wts, 0, &mut wts)?;
+            let t1 = std::time::Instant::now();
+            let out = crate::cpu::moe_experts(ge, ue, de, &h, n, d, fe, &ids, &wts, k);
+            let t2 = std::time::Instant::now();
+            dev.write_f32(&ms.d, &out)?;
+            if trace() && t2.elapsed().as_millis() + (t2 - t1).as_millis() > 50 {
+                eprintln!("[trace]   moe cpu {:.0?}, upload {:.0?}", t2 - t1, t2.elapsed());
+            }
+            dev.launch("moe_combine", n as u32, 256, 0, &[Arg::P(ms.d.ptr), Arg::P(ms.wts.ptr), Arg::P(0), Arg::P(s.mix.ptr), Arg::P(ms.sg.ptr),
+                Arg::P(s.mix.ptr), Arg::I(k as i32), Arg::I(d as i32)])?;
+        }
         Ok(())
     }
 

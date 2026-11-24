@@ -1833,6 +1833,173 @@ MMQV4(q4_k, T_Q4_K, 144)
 MMQV4(q5_k, T_Q5_K, 176)
 MMQV4(q6_k, T_Q6_K, 210)
 
+// keep-alive: sleeps while *flag (host-mapped) == id, at most max_ms; keeps the driver from lowering the clocks in the
+// short idle gaps of decoding
+extern "C" __global__ void keepalive(volatile unsigned int* flag, unsigned int id, unsigned int max_ms) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (*flag == id) {
+        __nanosleep(20000);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > (unsigned long long)max_ms * 1000000ull) break;
+    }
+}
+
+// ===================================================================================== mixture of experts
+// router: softmax over E logits, top-k, selected weights renormalized (Qwen3 MoE). One block (E <= 1024 threads) per token.
+extern "C" __global__ void moe_route(const float* logits, int E, int k, int* ids, float* wts) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float tw[16];
+    __shared__ int ti[16];
+    int t = blockIdx.x, e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = (blockDim.x + 31) >> 5;
+    float v = e < E ? logits[(size_t)t * E + e] : -1e30f;
+    // softmax
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    if (lane == 0) sv[warp] = m;
+    __syncthreads();
+    m = -1e30f;
+    for (int i = 0; i < nw; ++i) m = fmaxf(m, sv[i]);
+    __syncthreads();
+    float p = e < E ? expf(v - m) : 0.f;
+    float sum = p;
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    if (lane == 0) sv[warp] = sum;
+    __syncthreads();
+    sum = 0.f;
+    for (int i = 0; i < nw; ++i) sum += sv[i];
+    __syncthreads();
+    p /= sum;
+    // top-k by k rounds of a block argmax (ties -> lower index)
+    float cand = e < E ? p : -1.f;
+    for (int r = 0; r < k; ++r) {
+        float bv = cand;
+        int bi = e;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+        __syncthreads();
+        if (e == 0) {
+            float b = -2.f;
+            int bix = 0;
+            for (int i = 0; i < nw; ++i)
+                if (sv[i] > b || (sv[i] == b && si[i] < bix)) { b = sv[i]; bix = si[i]; }
+            tw[r] = b;
+            ti[r] = bix;
+        }
+        __syncthreads();
+        if (e == ti[r]) cand = -1.f;
+        __syncthreads();
+    }
+    if (e == 0) {
+        float s2 = 0.f;
+        for (int r = 0; r < k; ++r) s2 += tw[r];
+        for (int r = 0; r < k; ++r) {
+            ids[t * k + r] = ti[r];
+            wts[t * k + r] = tw[r] / s2;
+        }
+    }
+}
+
+// counting sort of the n * k (token, slot) pairs by expert; one block. seg[e] .. seg[e+1] = sorted range of expert e,
+// tok_of[s] = token of sorted pair s, e_of[s] = its expert, pos_of[t * k + j] = sorted position of (t, j)
+extern "C" __global__ void moe_sort(const int* ids, int nk, int k, int E, int* seg, int* tok_of, int* e_of, int* pos_of) {
+    __shared__ int cnt[1025];
+    __shared__ int fill[1024];
+    for (int e = threadIdx.x; e <= E; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < nk; i += blockDim.x) atomicAdd(&cnt[ids[i]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int e = 0; e < E; ++e) { int c = cnt[e]; seg[e] = acc; fill[e] = acc; acc += c; }
+        seg[E] = acc;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < nk; i += blockDim.x) {
+        int e = ids[i];
+        int s = atomicAdd(&fill[e], 1);
+        tok_of[s] = i / k;
+        e_of[s] = e;
+        pos_of[i] = s;
+    }
+}
+
+// expert matvec: block = (16 rows, sorted pair s); pairs of one expert are processed NT at a time (the block at the
+// start of each group of NT does the work, the others exit), so every expert's weights are read once per NT tokens.
+// x row of pair s = xmap ? xmap[s] : s (Q8, cols / 32 sub-blocks per row); y row = s (rows_e floats).
+template <int T, int BB, int NT>
+__device__ __forceinline__ void moe_mv_t(const uint8_t* __restrict__ W, int rows_e, int nb, long long estride, const int* seg, const int* e_of,
+                                         const int* xmap, const Q8* __restrict__ x, float* __restrict__ y) {
+    int s = blockIdx.y;
+    int e = e_of[s];
+    int st = seg[e], en = seg[e + 1];
+    if ((s - st) % NT != 0) return;
+    int c = min(NT, en - s);
+    __shared__ uint64_t tab[(Tab<T>::bytes + 7) / 8 + 1];
+    __shared__ uint8_t ksg[128];
+    if (Tab<T>::bytes > 0) {
+        const uint32_t* src = (const uint32_t*)Tab<T>::src();
+        for (int i = threadIdx.x; i < Tab<T>::bytes / 4; i += blockDim.x) ((uint32_t*)tab)[i] = src[i];
+    }
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) ksg[i] = KSIGNS_IQ2XS[i];
+    __syncthreads();
+    int nsub = nb * 8;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row0 = blockIdx.x * 16 + warp * 2;
+    if (row0 >= rows_e) return;
+    const size_t rb = (size_t)nb * BBP(T, BB);
+    const uint8_t* wr = W + (size_t)e * estride + (size_t)row0 * rb + Pad<T>::pre;
+    const Q8* xr[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        int ss = s + (t < c ? t : 0);
+        xr[t] = x + (size_t)(xmap ? xmap[ss] : ss) * nsub;
+    }
+    float acc[2][NT];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.f;
+    for (int sb = lane; sb < nsub; sb += 32) {
+        Q8 xl[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) xl[t] = xr[t][sb];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            if (row0 + r < rows_e) vdotn<T, NT>(wr + r * rb + (sb >> 3) * BBP(T, BB), sb & 7, xl, 1, acc[r], tab, ksg);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float v = acc[r][t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            if (lane == 0 && t < c && row0 + r < rows_e) y[(size_t)(s + t) * rows_e + row0 + r] = v;
+        }
+}
+
+// out[t] = sum_j w[t,j] * D[pos_of[t,j]] (or D[t] when pos_of is null: already combined, e.g. on the CPU)
+//          + sigmoid(sg[t]) * sh[t]  (shared expert, optional); out may alias sh
+extern "C" __global__ void moe_combine(const float* D, const float* w, const int* pos_of, const float* sh, const float* sg, float* out, int k, int d) {
+    int t = blockIdx.x;
+    float gs = sg ? 1.f / (1.f + expf(-sg[t])) : 0.f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float a = 0.f;
+        if (pos_of) {
+            for (int j = 0; j < k; ++j) a += w[t * k + j] * D[(size_t)pos_of[t * k + j] * d + i];
+        } else {
+            a = D[(size_t)t * d + i];
+        }
+        if (sh) a += gs * sh[(size_t)t * d + i];
+        out[(size_t)t * d + i] = a;
+    }
+}
+
 // ===================================================================================== vision encoder (ViT)
 __device__ __forceinline__ uint32_t pack_h2(float a, float b);
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1);
@@ -2417,9 +2584,9 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) { return (uint32_t
 #define FM_BK 32
 #define FM_QS 264      // f16 row stride of Q / K tiles (528 bytes: 16-byte aligned, conflict-free fragment loads)
 #define FM_VS 40       // f16 row stride of the transposed V tile
-template <int Q, int G> __device__ __forceinline__ void attn_mma_t(const float* q, const uint8_t* kc, const uint8_t* vc, const float* gate, float* out,
+template <int Q, int G, int BQ> __device__ __forceinline__ void attn_mma_t(const float* q, const uint8_t* kc, const uint8_t* vc, const float* gate, float* out,
                                                                   int nh, int nkv, int n, int pos0, float scale) {
-    constexpr int R = FM_BQ * G, NT = 32 * G;
+    constexpr int R = BQ * G, NT = 2 * R;
     extern __shared__ __align__(16) unsigned short fms[];
     unsigned short* Qs = fms;                      // [R][QS]
     unsigned short* Ks = Qs + R * FM_QS;           // [BK][QS]
@@ -2427,7 +2594,7 @@ template <int Q, int G> __device__ __forceinline__ void attn_mma_t(const float* 
     const uint32_t* Q32 = (const uint32_t*)Qs;
     const uint32_t* K32 = (const uint32_t*)Ks;
     const uint32_t* V32 = (const uint32_t*)Vt;
-    int kvh = blockIdx.x, t0 = blockIdx.y * FM_BQ;
+    int kvh = blockIdx.x, t0 = blockIdx.y * BQ;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int i = tid; i < R * 64; i += NT) {
         int r = i >> 6, d4 = (i & 63) * 4;
@@ -2442,7 +2609,7 @@ template <int Q, int G> __device__ __forceinline__ void attn_mma_t(const float* 
     float mr[2] = {-1e30f, -1e30f}, lr[2] = {0.f, 0.f};
     int ra = warp * 16 + (lane >> 2), rb = ra + 8;
     int lim[2] = {pos0 + t0 + ra / G, pos0 + t0 + rb / G};     // last key each row may see
-    int tmax = min(n - 1, t0 + FM_BQ - 1);
+    int tmax = min(n - 1, t0 + BQ - 1);
     int kend = pos0 + tmax + 1;
     const size_t rs = (size_t)nkv * KV<Q>::RB;
     const int c4 = lane & 3;
@@ -2559,10 +2726,10 @@ template <int Q, int G> __device__ __forceinline__ void attn_mma_t(const float* 
             }
         }
 }
-#define ATTN_MMA(QN, Q, G) extern "C" __global__ void __launch_bounds__(32 * G) attn_mma_##QN##_g##G(const float* q, const uint8_t* kc, const uint8_t* vc, \
-    const float* gate, float* out, int nh, int nkv, int n, int pos0, float scale) { attn_mma_t<Q, G>(q, kc, vc, gate, out, nh, nkv, n, pos0, scale); }
-ATTN_MMA(f16, 0, 4) ATTN_MMA(f16, 0, 6) ATTN_MMA(f16, 0, 8)
-ATTN_MMA(q8, 1, 4) ATTN_MMA(q8, 1, 6) ATTN_MMA(q8, 1, 8)
+#define ATTN_MMA(QN, Q, G, BQ) extern "C" __global__ void __launch_bounds__(2 * G * BQ) attn_mma_##QN##_g##G(const float* q, const uint8_t* kc, const uint8_t* vc, \
+    const float* gate, float* out, int nh, int nkv, int n, int pos0, float scale) { attn_mma_t<Q, G, BQ>(q, kc, vc, gate, out, nh, nkv, n, pos0, scale); }
+ATTN_MMA(f16, 0, 4, 16) ATTN_MMA(f16, 0, 6, 16) ATTN_MMA(f16, 0, 8, 8)
+ATTN_MMA(q8, 1, 4, 16) ATTN_MMA(q8, 1, 6, 16) ATTN_MMA(q8, 1, 8, 8)
 
 // ===================================================================================== fused element-wise + quantize
 // quantize a 256-value block held as 8 values per lane: Q8K (one scale) or 8 x Q8 (scale per 32 = 4 lanes)
@@ -2822,6 +2989,20 @@ extern "C" __global__ void __launch_bounds__(256) mv_bf16_t2(const uint16_t* W, 
         }
     }
 }
+
+#define MOE_MV(name, T, BB) \
+    extern "C" __global__ void __launch_bounds__(256) moe_mv_##name(const uint8_t* W, int rows_e, int nb, long long estride, const int* seg, const int* e_of, \
+        const int* xmap, const Q8* x, float* y) { moe_mv_t<T, BB, 4>(W, rows_e, nb, estride, seg, e_of, xmap, x, y); }
+MOE_MV(q4_k, T_Q4_K, 144)
+MOE_MV(q5_k, T_Q5_K, 176)
+MOE_MV(q6_k, T_Q6_K, 210)
+MOE_MV(q2_k, T_Q2_K, 84)
+MOE_MV(iq4_xs, T_IQ4_XS, 136)
+MOE_MV(iq3_s, T_IQ3_S, 110)
+MOE_MV(iq3_xxs, T_IQ3_XXS, 98)
+MOE_MV(iq2_s, T_IQ2_S, 82)
+MOE_MV(iq2_xs, T_IQ2_XS, 74)
+MOE_MV(iq2_xxs, T_IQ2_XXS, 66)
 
 #define MMVQ(name, T, BB) \
     extern "C" __global__ void mmvq_##name(const uint8_t* W, int rows, int nb, const Q8* x, float* y, int n) { mmvq<T, BB, 8>(W, rows, nb, x, y, n); } \

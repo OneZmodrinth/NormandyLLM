@@ -10,6 +10,7 @@ use crate::quant::tables::*;
 use crate::quant::{f16_to_f32, GType, QK_K};
 
 /// Activations quantized per 256-block: scale, int8 values, sums per 16 values.
+#[derive(Clone)]
 pub struct Q8 {
     pub n: usize,
     pub d: Vec<f32>,
@@ -736,6 +737,47 @@ mod avx {
         o.has_min = true;
     }
 
+    /// Q5_K: Q4_K layout + qh[32] (bit ib of byte l = 5th bit of value l of sub-block ib), qs at 48
+    #[inline(always)]
+    pub unsafe fn dec_q5_k(b: &[u8], o: &mut DecI) {
+        o.d = rd16(b, 0);
+        o.dmin = rd16(b, 2);
+        let scales = &b[4..16];
+        let k4 = |j: usize| -> (u8, u8) {
+            if j < 4 { (scales[j] & 63, scales[j + 4] & 63) } else {
+                ((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4), (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4))
+            }
+        };
+        let qh = _mm256_loadu_si256(b.as_ptr().add(16) as *const __m256i);
+        let qs = b.as_ptr().add(48);
+        let m = _mm256_set1_epi8(0x0f);
+        let sixteen = _mm256_set1_epi8(16);
+        let hb = |ib: i32| -> __m256i {
+            let bit = _mm256_set1_epi8((1u8 << ib) as i8);
+            _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, bit), bit), sixteen)
+        };
+        let mut mn = [0i16; 16];
+        for j in 0..4 {
+            let (sc1, m1) = k4(2 * j);
+            let (sc2, m2) = k4(2 * j + 1);
+            let v = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
+            let lo = _mm256_or_si256(_mm256_and_si256(v, m), hb(2 * j as i32));
+            let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 4), m), hb(2 * j as i32 + 1));
+            o.qa[2 * j] = lo;
+            o.sg[2 * j] = lo;
+            o.qa[2 * j + 1] = hi;
+            o.sg[2 * j + 1] = hi;
+            o.s16[2 * j] = s1(sc1 as i32);
+            o.s16[2 * j + 1] = s1(sc2 as i32);
+            mn[4 * j] = m1 as i16;
+            mn[4 * j + 1] = m1 as i16;
+            mn[4 * j + 2] = m2 as i16;
+            mn[4 * j + 3] = m2 as i16;
+        }
+        o.mins = _mm256_loadu_si256(mn.as_ptr() as *const __m256i);
+        o.has_min = true;
+    }
+
     /// other types: scalar decode, integer scales recovered from the float ones
     #[inline(always)]
     /// IQ1: values 8 * grid (-1 / 0 / 1) + delta (+-1), block scale d / 8; qa = |v|, sg = v
@@ -896,9 +938,108 @@ mod avx {
             GType::IQ4_XS => go!(|b, o| dec_iq4_xs(b, o)),
             GType::Q2_K => go!(|b, o| dec_q2_k(b, o)),
             GType::Q4_K => go!(|b, o| dec_q4_k(b, o)),
+            GType::Q5_K => go!(|b, o| dec_q5_k(b, o)),
             GType::IQ1_S => go!(|b, o| dec_iq1_s(b, o)),
             GType::IQ1_M => go!(|b, o| dec_iq1_m(b, o)),
             t => go!(|b, o| dec_generic(t, b, o, &mut tmp)),
         }
     }
+}
+
+/// Routed MoE experts on the CPU (expert weights in host memory): for every token t the sum over its k experts of
+/// w * down(silu(gate(h_t)) * up(h_t)). ge / ue: [E * fe rows, d cols], de: [E * d rows, fe cols].
+/// All experts of a layer run in two thread-pool jobs (gate + up rows, then down rows).
+pub fn moe_experts(ge: &Weight, ue: &Weight, de: &Weight, h: &[f32], n: usize, d: usize, fe: usize, ids: &[usize], wts: &[f32], k: usize) -> Vec<f32> {
+    let _p = crate::prof::scope("moe experts (CPU)");
+    let n_exp = ge.rows / fe;
+    let mut toks: Vec<Vec<(usize, f32)>> = vec![vec![]; n_exp];
+    for t in 0..n {
+        for j in 0..k {
+            toks[ids[t * k + j]].push((t, wts[t * k + j]));
+        }
+    }
+    let active: Vec<usize> = (0..n_exp).filter(|&e| !toks[e].is_empty()).collect();
+    let view = |w: &Weight, e: usize, rows: usize| -> Weight {
+        let rb = w.row_bytes();
+        Weight { ty: w.ty, rows, cols: w.cols, data: &w.data[e * rows * rb..(e + 1) * rows * rb] }
+    };
+    #[cfg(target_arch = "x86_64")]
+    let fast = has_avx2() && std::env::var("NORMANDY_NO_AVX").is_err() && supported_avx(ge.ty) && supported_avx(de.ty) && d % QK_K == 0 && fe % QK_K == 0;
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
+    let mut out = vec![0f32; n * d];
+    if !fast {
+        for &e in &active {
+            let tl = &toks[e];
+            let m = tl.len();
+            let mut x = vec![0f32; m * d];
+            for (i, &(t, _)) in tl.iter().enumerate() {
+                x[i * d..(i + 1) * d].copy_from_slice(&h[t * d..(t + 1) * d]);
+            }
+            let (mut g, mut u) = (vec![0f32; m * fe], vec![0f32; m * fe]);
+            matmul(&view(ge, e, fe), &x, m, &mut g);
+            matmul(&view(ue, e, fe), &x, m, &mut u);
+            for i in 0..m * fe {
+                g[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+            }
+            let mut y = vec![0f32; m * d];
+            matmul(&view(de, e, d), &g, m, &mut y);
+            for (i, &(t, w)) in tl.iter().enumerate() {
+                for c in 0..d {
+                    out[t * d + c] += w * y[i * d + c];
+                }
+            }
+        }
+        return out;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let hq: Vec<Q8> = (0..n).map(|t| quantize_q8(&h[t * d..(t + 1) * d])).collect();
+        let xq: Vec<Vec<Q8>> = active.iter().map(|&e| toks[e].iter().map(|&(t, _)| hq[t].clone()).collect()).collect();
+        let gv: Vec<Weight> = active.iter().map(|&e| view(ge, e, fe)).collect();
+        let uv: Vec<Weight> = active.iter().map(|&e| view(ue, e, fe)).collect();
+        let dvw: Vec<Weight> = active.iter().map(|&e| view(de, e, d)).collect();
+        // gate + up: items (expert index, which, row chunk)
+        const CH: usize = 64;
+        let mut g: Vec<Vec<f32>> = active.iter().map(|&e| vec![0f32; toks[e].len() * fe]).collect();
+        let mut u: Vec<Vec<f32>> = active.iter().map(|&e| vec![0f32; toks[e].len() * fe]).collect();
+        let gp: Vec<SendPtr> = g.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+        let up: Vec<SendPtr> = u.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+        let per = fe.div_ceil(CH);
+        let pool = crate::pool::pool();
+        pool.run(active.len() * 2 * per, &|it| {
+            let (ai, rest) = (it / (2 * per), it % (2 * per));
+            let (which, c) = (rest / per, rest % per);
+            let (w, y) = if which == 0 { (&gv[ai], gp[ai].0) } else { (&uv[ai], up[ai].0) };
+            unsafe { avx::rows(w, &xq[ai], c * CH, ((c + 1) * CH).min(fe), y) };
+        });
+        // silu(gate) * up, quantized per token row
+        let aq: Vec<Vec<Q8>> = (0..active.len()).map(|ai| {
+            let m = xq[ai].len();
+            (0..m).map(|i| {
+                let a: Vec<f32> = (0..fe).map(|c| { let x = g[ai][i * fe + c]; x / (1.0 + (-x).exp()) * u[ai][i * fe + c] }).collect();
+                quantize_q8(&a)
+            }).collect()
+        }).collect();
+        // down
+        let mut y: Vec<Vec<f32>> = active.iter().map(|&e| vec![0f32; toks[e].len() * d]).collect();
+        let yp: Vec<SendPtr> = y.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
+        let perd = d.div_ceil(CH);
+        pool.run(active.len() * perd, &|it| {
+            let (ai, c) = (it / perd, it % perd);
+            unsafe { avx::rows(&dvw[ai], &aq[ai], c * CH, ((c + 1) * CH).min(d), yp[ai].0) };
+        });
+        for (ai, &e) in active.iter().enumerate() {
+            for (i, &(t, w)) in toks[e].iter().enumerate() {
+                for c in 0..d {
+                    out[t * d + c] += w * y[ai][i * d + c];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn supported_avx(t: GType) -> bool {
+    supported(t) || matches!(t, GType::IQ1_S | GType::IQ1_M)
 }

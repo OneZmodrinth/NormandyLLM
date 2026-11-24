@@ -11,6 +11,11 @@ fn usage() -> ! {
 fn main() {
     // same GPU numbering as nvidia-smi
     std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    // load every kernel with the module: lazily loaded kernels wait for the device to go idle on their first launch,
+    // which never happens while the keep-alive kernel runs
+    if std::env::var("CUDA_MODULE_LOADING").is_err() {
+        std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+    }
     let a: Vec<String> = std::env::args().collect();
     if a.len() >= 2 && a[1] == "serve" {
         return serve_cmd(&a[2..]);
@@ -113,6 +118,7 @@ fn main() {
         "verify-gpu" => verify_gpu(g, Path::new(&a[3])),
         "gpubench" => gpubench(g),
         "bf16test" => bf16test(g),
+        "moebench" => moebench(g),
         _ => usage(),
     }
 }
@@ -228,7 +234,7 @@ fn selftest(g: &'static Gguf) {
     use normandy::linalg::{matmul_ref, Weight};
     let mut seen = std::collections::HashSet::new();
     for t in &g.tensors {
-        if !seen.insert(t.ty) || t.dims.len() < 2 || !t.name.starts_with("blk") {
+        if t.dims.len() < 2 || !t.name.starts_with("blk") || !seen.insert(t.ty) {
             continue;
         }
         let w = Weight::from(g, t);
@@ -643,5 +649,30 @@ fn bf16test(g: &'static Gguf) {
         let num: f32 = y.iter().zip(&yr).map(|(a, b)| (a - b) * (a - b)).sum();
         let den: f32 = yr.iter().map(|b| b * b).sum();
         println!("{k:12} rel err {:.2e}", (num / den).sqrt());
+    }
+}
+
+/// CPU MoE experts of one layer for 1 / 8 / 64 tokens (MB = NORMANDY_THREADS etc.)
+fn moebench(g: &'static Gguf) {
+    use normandy::linalg::Weight;
+    let w = |n: &str| Weight::from(g, g.tensor(n).expect(n));
+    let (ge, ue, de) = (w("blk.30.ffn_gate_exps.weight"), w("blk.30.ffn_up_exps.weight"), w("blk.30.ffn_down_exps.weight"));
+    let (d, fe, k) = (ge.cols, de.cols, 8);
+    let ne = ge.rows / fe;
+    for n in [1usize, 8, 64] {
+        let h: Vec<f32> = (0..n * d).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+        let mut rng = 12345u64;
+        let ids: Vec<usize> = (0..n * k).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng % ne as u64) as usize }).collect();
+        let wts = vec![0.125f32; n * k];
+        normandy::cpu::moe_experts(&ge, &ue, &de, &h, n, d, fe, &ids, &wts, k);
+        let reps = if n == 1 { 50 } else { 5 };
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            normandy::cpu::moe_experts(&ge, &ue, &de, &h, n, d, fe, &ids, &wts, k);
+        }
+        let dt = t.elapsed().as_secs_f64() / reps as f64;
+        let distinct = { let mut v = ids.clone(); v.sort(); v.dedup(); v.len() };
+        let bytes = distinct as f64 * (2.0 * fe as f64 * ge.row_bytes() as f64 + d as f64 * de.row_bytes() as f64);
+        println!("{n:3} tokens: {:.2} ms, {} experts, {:.1} GB/s", dt * 1e3, distinct, bytes / dt / 1e9);
     }
 }

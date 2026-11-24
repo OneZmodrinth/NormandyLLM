@@ -445,10 +445,28 @@ impl Engine {
     }
 
     pub fn generate_items(&mut self, items: &[Item], s: &Sampling, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Stats, String> {
+        let r = self.generate_inner(items, s, on_token);
+        self.keepalive(false);
+        r
+    }
+
+    fn keepalive(&mut self, on: bool) {
+        if let Backend::Gpu(m, _) = &mut self.be {
+            for d in m.devs.iter_mut() {
+                let _ = if on { d.keepalive_start(30_000) } else { d.keepalive_stop() };
+            }
+        }
+    }
+
+    fn generate_inner(&mut self, items: &[Item], s: &Sampling, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Stats, String> {
         let t0 = std::time::Instant::now();
         let (logits, cached) = self.prefill(items)?;
         let prompt_len = item_keys(items).len();
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        // keep-alive kernels while decoding (see Device::keepalive_start); not during prefill: large pageable copies
+        // would wait for them
+        let mut ka_t = std::time::Instant::now();
+        self.keepalive(true);
         if crate::prof::enabled() {
             eprintln!("[prefill {} tokens]", prompt_len - cached);
             crate::prof::report();
@@ -462,6 +480,10 @@ impl Engine {
         let eot = self.tok.eot.clone();
         let mut next = sample(&logits, s, &mut rng);
         loop {
+            if ka_t.elapsed().as_secs() >= 20 {
+                self.keepalive(true);
+                ka_t = std::time::Instant::now();
+            }
             if eot.contains(&next) {
                 st.finish = "stop";
                 break;
@@ -534,7 +556,12 @@ impl Engine {
                     None => sample(&lg[(n - 1) * v..n * v], s, &mut rng),
                 };
             } else {
+                let _p = crate::prof::scope("step: forward 1");
+                let ts = std::time::Instant::now();
                 let lg = self.forward(&[next])?;
+                if std::env::var("NORMANDY_TRACE").is_ok() && ts.elapsed().as_millis() > 200 {
+                    eprintln!("[trace] decode step {} took {:.0?}", st.gen_tokens, ts.elapsed());
+                }
                 self.tokens.push(next);
                 next = sample(&lg, s, &mut rng);
             }

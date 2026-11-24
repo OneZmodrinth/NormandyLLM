@@ -64,6 +64,8 @@ api!(Driver {
     cuMemAlloc_v2: fn(*mut CUdeviceptr, usize) -> CUresult;
     cuMemFree_v2: fn(CUdeviceptr) -> CUresult;
     cuMemAllocHost_v2: fn(*mut *mut c_void, usize) -> CUresult;
+    cuMemHostAlloc: fn(*mut *mut c_void, usize, c_uint) -> CUresult;
+    cuMemHostGetDevicePointer_v2: fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult;
     cuMemcpyHtoD_v2: fn(CUdeviceptr, *const c_void, usize) -> CUresult;
     cuMemcpyDtoH_v2: fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
     cuMemcpyHtoDAsync_v2: fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult;
@@ -74,6 +76,7 @@ api!(Driver {
     cuModuleGetFunction: fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
     cuModuleGetGlobal_v2: fn(*mut CUdeviceptr, *mut usize, CUmodule, *const c_char) -> CUresult;
     cuFuncSetAttribute: fn(CUfunction, c_int, c_int) -> CUresult;
+    cuFuncGetAttribute: fn(*mut c_int, c_int, CUfunction) -> CUresult;
     cuLaunchKernel: fn(CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, *mut *mut c_void, *mut *mut c_void) -> CUresult;
     cuStreamCreate: fn(*mut CUstream, c_uint) -> CUresult;
     cuStreamSynchronize: fn(CUstream) -> CUresult;

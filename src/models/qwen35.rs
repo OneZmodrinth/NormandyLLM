@@ -34,6 +34,11 @@ pub struct Config {
     pub n_vocab: usize,
     /// M-RoPE sections (t, h, w) of the rotated pairs
     pub rope_sections: [i32; 3],
+    /// mixture of experts (qwen35moe): experts, experts per token, expert / shared expert FFN width (0 = dense)
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
 }
 
 impl Config {
@@ -47,7 +52,7 @@ impl Config {
         Ok(Config {
             n_layer: n_all - nextn,
             n_embd: k("embedding_length")? as usize,
-            n_ff: k("feed_forward_length")? as usize,
+            n_ff: g.u64(&format!("{a}.feed_forward_length")).unwrap_or(0) as usize,
             n_head: k("attention.head_count")? as usize,
             n_head_kv: k("attention.head_count_kv")? as usize,
             head_dim: k("attention.key_length")? as usize,
@@ -72,6 +77,10 @@ impl Config {
                 }
                 sec
             },
+            n_expert: g.u64(&format!("{a}.expert_count")).unwrap_or(0) as usize,
+            n_expert_used: g.u64(&format!("{a}.expert_used_count")).unwrap_or(0) as usize,
+            n_ff_exp: g.u64(&format!("{a}.expert_feed_forward_length")).unwrap_or(0) as usize,
+            n_ff_shexp: g.u64(&format!("{a}.expert_shared_feed_forward_length")).unwrap_or(0) as usize,
         })
     }
     pub fn is_recurrent(&self, il: usize) -> bool {

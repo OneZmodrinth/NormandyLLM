@@ -19,7 +19,18 @@ pub struct Device {
     funcs: HashMap<String, CUfunction>,
     smem_set: HashMap<String, u32>,
     module: CUmodule,
+    /// keep-alive: a sleeping one-block kernel on its own stream while we generate, so the driver does not clock the
+    /// GPU down in the short idle gaps between layers (CPU experts, the other GPU's layers)
+    ka_stream: CUstream,
+    /// host-mapped flag: the keep-alive kernel with id k runs while *flag == k (written by the CPU, no stream order)
+    ka_host: *mut u32,
+    ka_flag: u64,
+    ka_id: u32,
+    /// page-locked staging buffer for host <-> device copies (pageable copies can stall behind other streams' kernels)
+    pinned: *mut u8,
 }
+
+const PIN: usize = 8 << 20;
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
@@ -98,7 +109,16 @@ impl Device {
             ptx.push(0);
             let mut module = std::ptr::null_mut();
             chk(d, (d.cuModuleLoadData)(&mut module, ptx.as_ptr() as *const c_void), "cuModuleLoadData")?;
-            Ok(Device { idx, name, cc, ctx, stream, funcs: HashMap::new(), smem_set: HashMap::new(), module })
+            let mut ka_stream = std::ptr::null_mut();
+            chk(d, (d.cuStreamCreate)(&mut ka_stream, 1), "cuStreamCreate")?;
+            let mut ka_host = std::ptr::null_mut();
+            chk(d, (d.cuMemHostAlloc)(&mut ka_host, 64, 1 | 2), "cuMemHostAlloc")?; // PORTABLE | DEVICEMAP
+            *(ka_host as *mut u32) = 0;
+            let mut ka_flag = 0u64;
+            chk(d, (d.cuMemHostGetDevicePointer_v2)(&mut ka_flag, ka_host, 0), "cuMemHostGetDevicePointer")?;
+            let mut pinned = std::ptr::null_mut();
+            chk(d, (d.cuMemAllocHost_v2)(&mut pinned, PIN), "cuMemAllocHost")?;
+            Ok(Device { idx, name, cc, ctx, stream, funcs: HashMap::new(), smem_set: HashMap::new(), module, ka_stream, ka_host: ka_host as *mut u32, ka_flag, ka_id: 0, pinned: pinned as *mut u8 })
         }
     }
 
@@ -146,8 +166,7 @@ impl Device {
     /// copies go through our (non-blocking) stream: the legacy synchronous copy is not ordered with it
     pub fn upload(&self, data: &[u8]) -> Result<Buf, String> {
         let b = self.alloc(data.len())?;
-        chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(b.ptr, data.as_ptr() as *const c_void, data.len(), self.stream) }, "upload")?;
-        self.sync()?;
+        self.h2d(b.ptr, data)?;
         Ok(b)
     }
 
@@ -156,29 +175,43 @@ impl Device {
     }
 
     pub fn write_f32(&self, b: &Buf, v: &[f32]) -> Result<(), String> {
-        self.bind();
-        chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(b.ptr, v.as_ptr() as *const c_void, v.len() * 4, self.stream) }, "write")?;
-        self.sync()
+        self.h2d(b.ptr, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
     }
 
     pub fn read_f32(&self, b: &Buf, off: usize, out: &mut [f32]) -> Result<(), String> {
+        self.d2h(b.ptr + (off * 4) as u64, unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) })
+    }
+
+    /// host -> device through the pinned staging buffer (synchronous)
+    fn h2d(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
         self.bind();
-        chk(drv(), unsafe { (drv().cuMemcpyDtoHAsync_v2)(out.as_mut_ptr() as *mut c_void, b.ptr + (off * 4) as u64, out.len() * 4, self.stream) }, "read")?;
-        self.sync()
+        for (i, c) in data.chunks(PIN).enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), self.pinned, c.len()) };
+            chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(dst + (i * PIN) as u64, self.pinned as *const c_void, c.len(), self.stream) }, "write")?;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// device -> host through the pinned staging buffer (synchronous)
+    fn d2h(&self, src: CUdeviceptr, out: &mut [u8]) -> Result<(), String> {
+        self.bind();
+        for (i, c) in out.chunks_mut(PIN).enumerate() {
+            chk(drv(), unsafe { (drv().cuMemcpyDtoHAsync_v2)(self.pinned as *mut c_void, src + (i * PIN) as u64, c.len(), self.stream) }, "read")?;
+            self.sync()?;
+            unsafe { std::ptr::copy_nonoverlapping(self.pinned, c.as_mut_ptr(), c.len()) };
+        }
+        Ok(())
     }
 
     /// device bytes -> host (synchronous)
     pub fn read_raw(&self, src: CUdeviceptr, out: &mut [u8]) -> Result<(), String> {
-        self.bind();
-        chk(drv(), unsafe { (drv().cuMemcpyDtoHAsync_v2)(out.as_mut_ptr() as *mut c_void, src, out.len(), self.stream) }, "read")?;
-        self.sync()
+        self.d2h(src, out)
     }
 
     /// host bytes -> device (synchronous)
     pub fn write_raw(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
-        self.bind();
-        chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(dst, data.as_ptr() as *const c_void, data.len(), self.stream) }, "write")?;
-        self.sync()
+        self.h2d(dst, data)
     }
 
     pub fn copy(&self, dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> Result<(), String> {
@@ -188,6 +221,58 @@ impl Device {
     pub fn zero(&self, b: &Buf) -> Result<(), String> {
         self.bind();
         chk(drv(), unsafe { (drv().cuMemsetD8Async)(b.ptr, 0, b.bytes, self.stream) }, "memset")
+    }
+
+    /// static + dynamic shared memory above 48 KB needs an explicit opt-in per function. Setting it can wait for the
+    /// device to go idle, so the opt-in is the device maximum, done once (`preset_smem` at load time)
+    fn smem_optin(&mut self, name: &str, f: CUfunction, smem: u32) -> Result<(), String> {
+        let mut st = 0i32;
+        unsafe { (drv().cuFuncGetAttribute)(&mut st, 1, f) }; // SHARED_SIZE_BYTES (static)
+        if st as u32 + smem > 48 * 1024 {
+            let mut max = 0i32;
+            unsafe { (drv().cuDeviceGetAttribute)(&mut max, 97, self.idx) }; // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+            let want = ((max - st) as u32).max(smem);
+            chk(drv(), unsafe { (drv().cuFuncSetAttribute)(f, 8, want as i32) }, &format!("{name}: {smem} bytes of shared memory"))?;
+            self.smem_set.insert(name.to_string(), want);
+        } else {
+            self.smem_set.insert(name.to_string(), u32::MAX);
+        }
+        Ok(())
+    }
+
+    /// opt in to large dynamic shared memory up front (kernels that would otherwise do it on their first launch)
+    pub fn preset_smem(&mut self, names: &[String]) {
+        for n in names {
+            if self.smem_set.contains_key(n.as_str()) {
+                continue;
+            }
+            if let Ok(f) = self.func(n) {
+                let _ = self.smem_optin(n, f, 48 * 1024 + 1);
+            }
+        }
+    }
+
+    /// start the keep-alive kernel (it stops by itself after `max_ms`, at keepalive_stop, or when a new one starts)
+    pub fn keepalive_start(&mut self, max_ms: u32) -> Result<(), String> {
+        if std::env::var("NORMANDY_NO_KEEPALIVE").is_ok() {
+            return Ok(());
+        }
+        self.bind();
+        let f = self.func("keepalive")?;
+        self.ka_id = self.ka_id.wrapping_add(1).max(1);
+        unsafe {
+            std::ptr::write_volatile(self.ka_host, self.ka_id);
+            let mut a0 = self.ka_flag;
+            let mut a1 = self.ka_id as u64;
+            let mut a2 = max_ms as u64;
+            let mut ptrs = [&mut a0 as *mut u64 as *mut c_void, &mut a1 as *mut u64 as *mut c_void, &mut a2 as *mut u64 as *mut c_void];
+            chk(drv(), (drv().cuLaunchKernel)(f, 1, 1, 1, 32, 1, 1, 0, self.ka_stream, ptrs.as_mut_ptr(), std::ptr::null_mut()), "keepalive")
+        }
+    }
+
+    pub fn keepalive_stop(&self) -> Result<(), String> {
+        unsafe { std::ptr::write_volatile(self.ka_host, 0) };
+        Ok(())
     }
 
     pub fn sync(&self) -> Result<(), String> {
@@ -211,9 +296,7 @@ impl Device {
         }
         let f = self.func(name)?;
         if smem > 0 && self.smem_set.get(name).copied().unwrap_or(0) < smem {
-            // static + dynamic shared memory above 48 KB needs an explicit opt-in per function
-            chk(drv(), unsafe { (drv().cuFuncSetAttribute)(f, 8, smem as i32) }, &format!("{name}: {smem} bytes of shared memory"))?;
-            self.smem_set.insert(name.to_string(), smem);
+            self.smem_optin(name, f, smem)?;
         }
         let mut vals: Vec<u64> = args.iter().map(|a| match a {
             Arg::P(p) => *p,
