@@ -70,6 +70,8 @@ struct Scratch {
     /// split-K decode attention partials
     apart: Buf,
     aml: Buf,
+    /// per-row M-RoPE positions (t, h, w) of the current chunk (image rows)
+    pos3: Buf,
 }
 
 pub struct GpuModel {
@@ -100,6 +102,11 @@ pub struct GpuModel {
     /// snapshot slots per recurrent layer = max MTP drafts per step
     pub max_draft: usize,
     snap_n: usize,
+    /// vision encoder (mmproj) on device 0
+    pub vision: Option<crate::models::vision::Vision>,
+    /// rope position of KV row r = r + rope_delta (set per forward); `use_pos3`: per-row (t, h, w) in scratch.pos3
+    rope_delta: i64,
+    use_pos3: bool,
 }
 
 pub struct GpuState {
@@ -114,12 +121,14 @@ pub struct GpuState {
     pub mtp_pos: usize,
     h_last: Option<Buf>,
     h_pending: bool,
+    /// RoPE position = KV row + rope_delta (images take max(w, h) positions for w * h rows)
+    pub rope_delta: i64,
     /// prompt cache checkpoints (PS_SLOTS): recurrent state + MTP position, e.g. at the start of the last assistant
     /// turn and at the end of the last prompt (the KV cache needs no copy: later rows are simply overwritten)
     conv_ps: Vec<Option<Buf>>,
     ssm_ps: Vec<Option<Buf>>,
     h_last_ps: Option<Buf>,
-    ps_meta: [Option<(usize, usize, bool)>; PS_SLOTS], // pos, mtp_pos, h_pending
+    ps_meta: [Option<(usize, usize, bool, i64)>; PS_SLOTS], // pos, mtp_pos, h_pending, rope_delta
 }
 
 pub const PS_SLOTS: usize = 2;
@@ -182,6 +191,11 @@ fn big(n: usize) -> bool {
 
 impl GpuModel {
     pub fn load(g: &'static Gguf, max_ctx: usize) -> Result<GpuModel, String> {
+        Self::load_with(g, max_ctx, None)
+    }
+
+    /// with an mmproj (vision encoder on device 0)
+    pub fn load_with(g: &'static Gguf, max_ctx: usize, mmproj: Option<&'static Gguf>) -> Result<GpuModel, String> {
         let cfg = Config::from_gguf(g)?;
         let max_ctx = max_ctx.max(256);
         let n = crate::cuda::device_count();
@@ -203,6 +217,10 @@ impl GpuModel {
         let wb = |b: usize| b + b / 25;
         let mut budget: Vec<isize> = devs.iter().map(|d| d.mem_info().0 as isize - (500 << 20) - scratch_bytes as isize).collect();
         budget[0] -= (wb(out_bytes) + MAX_LOGITS * cfg.n_vocab * 4 + 4 * CHUNK * cfg.n_embd * 4) as isize; // LM head, logits, MTP buffers
+        let vis_tokens: usize = std::env::var("NORMANDY_IMAGE_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        if let Some(mm) = mmproj {
+            budget[0] -= crate::models::vision::vram_bytes(mm, vis_tokens) as isize;
+        }
         if has_mtp {
             budget[0] -= wb(blk_bytes(cfg.n_layer)) as isize;
         }
@@ -364,7 +382,7 @@ impl GpuModel {
                 z: f(c * cfg.d_inner)?, beta: f(c * cfg.v_heads)?, alpha: f(c * cfg.v_heads)?, o: f(c * cfg.d_inner)?,
                 qg: f(c * cfg.n_head * cfg.head_dim * 2)?, k: f(c * cfg.n_head_kv * cfg.head_dim)?, v: f(c * cfg.n_head_kv * cfg.head_dim)?,
                 q: f(c * cfg.n_head * cfg.head_dim)?, gate: f(c * cfg.n_head * cfg.head_dim)?,
-                apart: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * cfg.head_dim)?, aml: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * 2)?,
+                apart: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * cfg.head_dim)?, aml: f(MAX_LOGITS * cfg.n_head * AD_SPLITS * 2)?, pos3: f(c * 3)?,
             })
         }).collect::<Result<Vec<_>, _>>()?;
         let d0 = &devs[0];
@@ -375,8 +393,21 @@ impl GpuModel {
         let (hn, me, mh, mc) = (d0.alloc(rows)?, d0.alloc(rows)?, d0.alloc(rows)?, d0.alloc(2 * rows)?);
         let split: Vec<String> = (0..devs.len()).map(|d| format!("{}: {} layers", devs[d].name, assign.iter().filter(|&&a| a == d).count())).collect();
         eprintln!("[normandy] GPU split: {}{}", split.join(", "), if mtp.is_some() { " + MTP head" } else { "" });
-        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0,
+        let vision = match mmproj {
+            Some(mm) => {
+                let v = crate::models::vision::Vision::load(mm, &devs[0])?;
+                eprintln!("[normandy] vision encoder: {} layers, up to {} image tokens", v.cfg.n_layer, v.cfg.max_tokens);
+                Some(v)
+            }
+            None => None,
+        };
+        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, rope_delta: 0, use_pos3: false, vision,
                       taps: None, pending: false, spec: true })
+    }
+
+    pub fn encode_image(&mut self, img: &crate::image::Rgb) -> Result<crate::models::vision::ImageEmb, String> {
+        let v: *const crate::models::vision::Vision = self.vision.as_ref().ok_or("this model was loaded without a vision encoder (mmproj)")?;
+        unsafe { &*v }.encode(&mut self.devs[0], img)
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -386,7 +417,7 @@ impl GpuModel {
     pub fn new_state(&self) -> Result<GpuState, String> {
         let c = &self.cfg;
         let mut st = GpuState { pos: 0, kv: vec![], conv: vec![], ssm: vec![], conv_snap: vec![], ssm_snap: vec![], mtp_kv: None, mtp_pos: 0,
-                                h_last: None, h_pending: false, conv_ps: vec![], ssm_ps: vec![], h_last_ps: None, ps_meta: [None; PS_SLOTS] };
+                                h_last: None, h_pending: false, rope_delta: 0, conv_ps: vec![], ssm_ps: vec![], h_last_ps: None, ps_meta: [None; PS_SLOTS] };
         let kvb = self.max_ctx * c.n_head_kv * kv_row_bytes(self.kv_q8, c.head_dim);
         for (il, l) in self.layers.iter().enumerate() {
             let d = &self.devs[l.dev];
@@ -429,7 +460,7 @@ impl GpuModel {
         let c = &self.cfg;
         Config { n_layer: c.n_layer, n_embd: c.n_embd, n_ff: c.n_ff, n_head: c.n_head, n_head_kv: c.n_head_kv, head_dim: c.head_dim,
                  n_rot: c.n_rot, rope_base: c.rope_base, eps: c.eps, attn_interval: c.attn_interval, d_conv: c.d_conv, d_inner: c.d_inner,
-                 k_dim: c.k_dim, k_heads: c.k_heads, v_heads: c.v_heads, n_vocab: c.n_vocab }
+                 k_dim: c.k_dim, k_heads: c.k_heads, v_heads: c.v_heads, n_vocab: c.n_vocab, rope_sections: c.rope_sections }
     }
 
     /// quantize `n` rows of `x` (cols each) into the device's activation scratch
@@ -497,12 +528,43 @@ impl GpuModel {
     }
 
     fn forward_chunk(&mut self, st: &mut GpuState, toks: &[u32], n_logits: usize, snap: bool) -> Result<Vec<f32>, String> {
-        let n = toks.len();
-        let c = self.cfg_clone();
-        let d = c.n_embd;
-        let mut x = vec![0f32; n * d];
+        let d = self.cfg.n_embd;
+        let mut x = vec![0f32; toks.len() * d];
         for (i, &t) in toks.iter().enumerate() {
             self.embd.row(t as usize, &mut x[i * d..(i + 1) * d]);
+        }
+        self.forward_rows(st, x, None, n_logits, snap)
+    }
+
+    /// Input embedding rows (e.g. an image's), optionally with M-RoPE positions (t, h, w) per row; at most CHUNK rows.
+    pub fn forward_embd(&mut self, st: &mut GpuState, rows: &[f32], pos3: Option<&[i32]>, n_logits: usize) -> Result<Vec<f32>, String> {
+        let d = self.cfg.n_embd;
+        let n = rows.len() / d;
+        if st.pos + n > self.max_ctx {
+            return Err(format!("context full ({} tokens)", self.max_ctx));
+        }
+        let mut last = vec![];
+        for c0 in (0..n).step_by(CHUNK) {
+            let c1 = (c0 + CHUNK).min(n);
+            let k = if c1 == n { n_logits.min(c1 - c0) } else { 0 };
+            last = self.forward_rows(st, rows[c0 * d..c1 * d].to_vec(), pos3.map(|p| &p[c0 * 3..c1 * 3]), k, false)?;
+        }
+        Ok(last)
+    }
+
+    fn forward_rows(&mut self, st: &mut GpuState, mut x: Vec<f32>, pos3: Option<&[i32]>, n_logits: usize, snap: bool) -> Result<Vec<f32>, String> {
+        let c = self.cfg_clone();
+        let d = c.n_embd;
+        let n = x.len() / d;
+        let e_rows = if self.mtp.is_some() && self.spec { Some(x.clone()) } else { None };
+        self.rope_delta = st.rope_delta;
+        self.use_pos3 = pos3.is_some();
+        if let Some(p3) = pos3 {
+            let pf: Vec<f32> = p3.iter().map(|&v| f32::from_bits(v as u32)).collect();
+            for dv in 0..self.devs.len() {
+                let b: *const Buf = &self.scratch[dv].pos3;
+                self.devs[dv].write_f32(unsafe { &*b }, &pf)?;
+            }
         }
         let mut cur = self.layers[0].dev;
         self.devs[cur].write_f32(&self.scratch[cur].x, &x)?;
@@ -528,6 +590,7 @@ impl GpuModel {
                 self.taps.as_mut().unwrap().push((il, v));
             }
         }
+        self.use_pos3 = false;
         self.flush(cur, n)?;
         // final hidden rows -> device 0, output norm for all rows (MTP input), LM head for the last n_logits rows
         let (hn, on) = (self.hn.ptr, self.out_norm.ptr);
@@ -546,9 +609,9 @@ impl GpuModel {
             logits = vec![0f32; n_logits * c.n_vocab];
             self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
         }
-        // MTP catch-up: every hidden row whose next token is known fills the MTP KV cache
-        if self.mtp.is_some() && self.spec {
-            self.mtp_catch_up(st, toks)?;
+        // MTP catch-up: every hidden row whose next input is known fills the MTP KV cache
+        if let Some(e) = e_rows {
+            self.mtp_catch_up(st, &e)?;
         }
         st.pos += n;
         Ok(logits)
@@ -583,9 +646,12 @@ impl GpuModel {
         self.mv(dv, v, s.h.ptr, n, s.v.ptr)?;
         let (nkv, hd) = (c.n_head_kv, c.head_dim);
         let kv_q8 = self.kv_q8;
+        let rp = (pos as i64 + self.rope_delta) as i32;
+        let p3 = if self.use_pos3 { s.pos3.ptr } else { 0 };
+        let sec = c.rope_sections;
         let dev = &mut self.devs[dv];
         dev.launch("attn_prep_k", (n * nkv) as u32, 128, 0, &[Arg::P(s.k.ptr), Arg::P(k_norm), Arg::I(nkv as i32), Arg::I(hd as i32),
-            Arg::I(pos as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps)])?;
+            Arg::I(rp), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps), Arg::P(p3), Arg::I(sec[0]), Arg::I(sec[1]), Arg::I(sec[2])])?;
         let row = (nkv * kv_row_bytes(kv_q8, hd)) as u64;
         let rows = n * nkv;
         dev.launch(if kv_q8 { "kv_store_q8" } else { "kv_store_f16" }, (rows as u32).div_ceil(8), 256, 0, &[Arg::P(s.k.ptr), Arg::P(s.v.ptr),
@@ -630,9 +696,12 @@ impl GpuModel {
                 self.mv(dv, q, s.h.ptr, n, s.qg.ptr)?;
                 self.attn_kv(dv, k, v, k_norm.ptr, n, pos, kc, vc)?;
                 let kv_q8 = self.kv_q8;
+                let rp = (pos as i64 + self.rope_delta) as i32;
+                let p3 = if self.use_pos3 { s.pos3.ptr } else { 0 };
                 let dev = &mut self.devs[dv];
                 dev.launch("attn_prep_q", (n * nh) as u32, 128, 0, &[Arg::P(s.qg.ptr), Arg::P(s.q.ptr), Arg::P(s.gate.ptr), Arg::P(q_norm.ptr),
-                    Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(pos as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), eps])?;
+                    Arg::I(nh as i32), Arg::I(hd as i32), Arg::I(rp), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), eps,
+                    Arg::P(p3), Arg::I(c.rope_sections[0]), Arg::I(c.rope_sections[1]), Arg::I(c.rope_sections[2])])?;
                 let g = nh / nkv;
                 if n > MAX_LOGITS && hd == 256 && matches!(g, 4 | 6 | 8) && std::env::var("NORMANDY_OLD_FA").is_err() {
                     let smem = (((16 * g + 32) * 264 + 256 * 40) * 2) as u32;
@@ -678,13 +747,18 @@ impl GpuModel {
 
     /// MTP input rows: [RMSNorm(emb(tok_j)) | RMSNorm(h_j)] -> eh_proj -> device-0 scratch.x ; h rows at `hrows`
     fn mtp_input(&mut self, toks: &[u32], hrows: u64) -> Result<(), String> {
-        let n = toks.len();
         let d = self.cfg.n_embd;
-        let mut e = vec![0f32; n * d];
+        let mut e = vec![0f32; toks.len() * d];
         for (i, &t) in toks.iter().enumerate() {
             self.embd.row(t as usize, &mut e[i * d..(i + 1) * d]);
         }
-        self.devs[0].write_f32(&self.me, &e)?;
+        self.mtp_input_rows(&e, hrows)
+    }
+
+    fn mtp_input_rows(&mut self, e: &[f32], hrows: u64) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let n = e.len() / d;
+        self.devs[0].write_f32(&self.me, e)?;
         let m: *const Mtp = self.mtp.as_ref().unwrap();
         let m = unsafe { &*m };
         let (mep, mcp) = (self.me.ptr, self.mc.ptr);
@@ -697,31 +771,30 @@ impl GpuModel {
 
     /// MTP KV for rows whose next token is known: (pending h_last, toks[0]), (hn[0], toks[1]), ..., (hn[n-2], toks[n-1]);
     /// hn[n-1] becomes the new pending row
-    fn mtp_catch_up(&mut self, st: &mut GpuState, toks: &[u32]) -> Result<(), String> {
-        let n = toks.len();
+    fn mtp_catch_up(&mut self, st: &mut GpuState, e: &[f32]) -> Result<(), String> {
         let d = self.cfg.n_embd;
+        let n = e.len() / d;
         let rowb = (d * 4) as u64;
         let mh = self.mh.ptr;
-        let mut pairs: Vec<u32> = vec![];
-        let mut r = 0u64;
+        // pairs (hidden row, next input row): (pending h_last, e[0]), (hn[0], e[1]), .., (hn[n-2], e[n-1])
+        let (mut r, e0) = (0u64, if st.h_pending { 0 } else { 1 });
         if st.h_pending {
             self.devs[0].copy(mh, st.h_last.as_ref().unwrap().ptr, d * 4)?;
-            pairs.push(toks[0]);
             r = 1;
         }
         if n > 1 {
             self.devs[0].copy(mh + r * rowb, self.hn.ptr, (n - 1) * d * 4)?;
-            pairs.extend_from_slice(&toks[1..]);
         }
         self.devs[0].copy(st.h_last.as_ref().unwrap().ptr, self.hn.ptr + (n as u64 - 1) * rowb, d * 4)?;
         st.h_pending = true;
-        if pairs.is_empty() {
+        let np = n - e0;
+        if np == 0 {
             return Ok(());
         }
-        for chunk_start in (0..pairs.len()).step_by(CHUNK) {
-            let toks2: Vec<u32> = pairs[chunk_start..(chunk_start + CHUNK).min(pairs.len())].to_vec();
-            let k = toks2.len();
-            self.mtp_input(&toks2, mh + chunk_start as u64 * rowb)?;
+        self.rope_delta = st.rope_delta;
+        for c0 in (0..np).step_by(CHUNK) {
+            let k = (np - c0).min(CHUNK);
+            self.mtp_input_rows(&e[(e0 + c0) * d..(e0 + c0 + k) * d], mh + c0 as u64 * rowb)?;
             let m: *const Mtp = self.mtp.as_ref().unwrap();
             let m = unsafe { &*m };
             let (kc, vc) = st.mtp_kv.as_ref().map(|(a, b)| (a.ptr, b.ptr)).unwrap();
@@ -746,6 +819,7 @@ impl GpuModel {
         let m = unsafe { &*m };
         let kv = st.mtp_kv.as_ref().map(|(a, b)| (a.ptr, b.ptr));
         self.pending = false;
+        self.rope_delta = st.rope_delta;
         self.layer(&m.layer, 1, st.mtp_pos, kv, None, (0, 0))?;
         self.flush(0, 1)?;
         st.mtp_pos += 1;
@@ -807,6 +881,7 @@ impl GpuModel {
             let m = unsafe { &*m };
             let kv = st.mtp_kv.as_ref().map(|(a, b)| (a.ptr, b.ptr));
             self.pending = false;
+            self.rope_delta = st.rope_delta;
             self.layer(&m.layer, 1, st.mtp_pos, kv, None, (0, 0))?;
             self.flush(0, 1)?;
             st.mtp_pos += 1;
@@ -849,6 +924,7 @@ impl GpuModel {
         st.pos = 0;
         st.mtp_pos = 0;
         st.h_pending = false;
+        st.rope_delta = 0;
         for d in &self.devs {
             d.sync()?;
         }
@@ -869,13 +945,13 @@ impl GpuModel {
         if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
             self.devs[0].copy(b.ptr + (slot * a.bytes) as u64, a.ptr, a.bytes)?;
         }
-        st.ps_meta[slot] = Some((st.pos, st.mtp_pos, st.h_pending));
+        st.ps_meta[slot] = Some((st.pos, st.mtp_pos, st.h_pending, st.rope_delta));
         Ok(())
     }
 
     /// prompt cache: back to checkpoint `slot` (KV rows beyond it are simply overwritten later)
     pub fn restore_prompt(&mut self, st: &mut GpuState, slot: usize) -> Result<bool, String> {
-        let Some((pos, mpos, hp)) = st.ps_meta[slot] else { return Ok(false) };
+        let Some((pos, mpos, hp, rd)) = st.ps_meta[slot] else { return Ok(false) };
         for il in 0..self.cfg.n_layer {
             let d = &self.devs[self.layers[il].dev];
             if let (Some(a), Some(b)) = (&st.conv[il], &st.conv_ps[il]) {
@@ -891,6 +967,7 @@ impl GpuModel {
         st.pos = pos;
         st.mtp_pos = mpos;
         st.h_pending = hp;
+        st.rope_delta = rd;
         Ok(true)
     }
 

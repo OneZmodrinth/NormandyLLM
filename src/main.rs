@@ -15,6 +15,19 @@ fn main() {
     if a.len() >= 2 && a[1] == "serve" {
         return serve_cmd(&a[2..]);
     }
+    if a.len() >= 4 && a[1] == "imgtest" {
+        // imgtest in out.rgb [w h]: decode (+ resize) to raw RGB, prints "w h"
+        let bytes = std::fs::read(&a[2]).unwrap();
+        let t = std::time::Instant::now();
+        let mut img = normandy::image::decode(&bytes).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let dt = t.elapsed();
+        if a.len() >= 6 {
+            img = normandy::image::resize_bicubic(&img, a[4].parse().unwrap(), a[5].parse().unwrap());
+        }
+        std::fs::write(&a[3], &img.px).unwrap();
+        println!("{} {} {:.1?}", img.w, img.h, dt);
+        return;
+    }
     if a.len() < 3 {
         usage();
     }
@@ -36,7 +49,7 @@ fn main() {
             for k in keys {
                 let v = &g.kv[k];
                 match v.as_arr() {
-                    Some(arr) => println!("{k} = [{} values]{}", arr.len(), if arr.len() <= 8 { format!(" {:?}", arr) } else { String::new() }),
+                    Some(arr) => println!("{k} = [{} values]{}", arr.len(), if arr.len() <= 32 { format!(" {:?}", arr) } else { String::new() }),
                     None => println!("{k} = {v:?}"),
                 }
             }
@@ -561,6 +574,7 @@ fn gpubench(g: &'static Gguf) {
 /// normandy serve -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--alias name] [--cpu] [--no-spec] [-t threads]
 fn serve_cmd(args: &[String]) {
     let mut model = String::new();
+    let mut mmproj = String::new();
     let (mut host, mut port, mut ctx, mut alias, mut cpu, mut spec) = ("127.0.0.1".to_string(), 8080u16, 16384usize, String::new(), false, true);
     let mut i = 0;
     while i < args.len() {
@@ -572,6 +586,8 @@ fn serve_cmd(args: &[String]) {
             "-c" | "--ctx-size" => { ctx = v.parse().unwrap_or(16384); i += 1; }
             "--alias" | "-a" => { alias = v; i += 1; }
             "-t" | "--threads" => { std::env::set_var("NORMANDY_THREADS", &v); i += 1; }
+            "--mmproj" => { mmproj = v; i += 1; }
+            "--no-mmproj" => mmproj.clear(),
             "--cpu" => cpu = true,
             "--no-spec" => spec = false,
             other => eprintln!("[normandy] ignoring argument {other}"),
@@ -587,7 +603,10 @@ fn serve_cmd(args: &[String]) {
     }
     let g: &'static Gguf = Box::leak(Box::new(Gguf::open(Path::new(&model)).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) })));
     let t0 = std::time::Instant::now();
-    let engine = normandy::engine::Engine::new(g, ctx, cpu, spec).unwrap_or_else(|e| { eprintln!("[normandy] load failed: {e}"); std::process::exit(1) });
+    let mm: Option<&'static Gguf> = if mmproj.is_empty() { None } else {
+        Some(Box::leak(Box::new(Gguf::open(Path::new(&mmproj)).unwrap_or_else(|e| { eprintln!("[normandy] mmproj: {e}"); std::process::exit(1) }))))
+    };
+    let engine = normandy::engine::Engine::new_with(g, ctx, cpu, spec, mm).unwrap_or_else(|e| { eprintln!("[normandy] load failed: {e}"); std::process::exit(1) });
     println!("[normandy] model loaded in {:.1?} on {}", t0.elapsed(), engine.backend_name());
     if alias.is_empty() {
         alias = Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());

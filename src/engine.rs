@@ -5,7 +5,41 @@
 use crate::gguf::Gguf;
 use crate::models::qwen35::{Model, State};
 use crate::models::qwen35_gpu::{GpuModel, GpuState};
+use crate::models::vision::ImageEmb;
 use crate::tokenizer::Tokenizer;
+use std::sync::Arc;
+
+/// prompt element: a token, or an image (its rows of input embeddings) with a content key for the prompt cache
+#[derive(Clone)]
+pub enum Item {
+    Tok(u32),
+    Img(Arc<ImageEmb>, u32),
+}
+
+/// cache key of every input row (image rows get keys with the top bit set, derived from the image content)
+pub fn item_keys(items: &[Item]) -> Vec<u32> {
+    let mut k = vec![];
+    for it in items {
+        match it {
+            Item::Tok(t) => k.push(*t),
+            Item::Img(e, key) => {
+                for i in 0..(e.nx * e.ny) as u32 {
+                    k.push(0x8000_0000 | (key.wrapping_add(i.wrapping_mul(0x9E37_79B9)) & 0x7FFF_FFFF));
+                }
+            }
+        }
+    }
+    k
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 pub enum Backend {
     Gpu(Box<GpuModel>, Box<GpuState>),
@@ -132,6 +166,8 @@ pub struct Engine {
     /// prompt cache checkpoints: tokens they represent (+ the logits after them for the end-of-prompt one)
     ckpt: Vec<Option<(Vec<u32>, Option<Vec<f32>>)>>,
     im_start: Option<u32>,
+    /// encoded images by content hash (chat clients resend the whole history every turn)
+    images: Vec<(u64, Arc<ImageEmb>)>,
 }
 
 /// checkpoint slots: start of the last turn of the previous prompt, end of the previous prompt
@@ -140,10 +176,17 @@ const CK_END: usize = 1;
 
 impl Engine {
     pub fn new(g: &'static Gguf, n_ctx: usize, cpu: bool, spec: bool) -> Result<Engine, String> {
+        Self::new_with(g, n_ctx, cpu, spec, None)
+    }
+
+    pub fn new_with(g: &'static Gguf, n_ctx: usize, cpu: bool, spec: bool, mmproj: Option<&'static Gguf>) -> Result<Engine, String> {
         let tok = Tokenizer::from_gguf(g)?;
         let gpu_ok = !cpu && crate::cuda::device_count() > 0;
+        if mmproj.is_some() && !gpu_ok {
+            eprintln!("[normandy] vision needs the GPU backend: images are disabled");
+        }
         let be = if gpu_ok {
-            let mut m = GpuModel::load(g, n_ctx)?;
+            let mut m = GpuModel::load_with(g, n_ctx, mmproj)?;
             m.spec = spec;
             let st = m.new_state()?;
             Backend::Gpu(Box::new(m), Box::new(st))
@@ -157,7 +200,7 @@ impl Engine {
         let max_draft = match &be { Backend::Gpu(m, _) => m.max_draft, _ => 1 };
         let pmin = std::env::var("NORMANDY_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.65);
         let im_start = tok.token_id("<|im_start|>");
-        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start })
+        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start, images: vec![] })
     }
 
     pub fn backend_name(&self) -> String {
@@ -165,6 +208,28 @@ impl Engine {
             Backend::Gpu(m, _) => format!("cuda ({})", m.devs.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(" + ")),
             Backend::Cpu(..) => format!("cpu ({} threads)", crate::linalg::n_threads()),
         }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        matches!(&self.be, Backend::Gpu(m, _) if m.vision.is_some())
+    }
+
+    /// decode + encode an image (cached by content)
+    pub fn image_item(&mut self, bytes: &[u8]) -> Result<Item, String> {
+        let h = fnv(bytes);
+        if let Some((_, e)) = self.images.iter().find(|(k, _)| *k == h) {
+            return Ok(Item::Img(e.clone(), h as u32));
+        }
+        let Backend::Gpu(m, _) = &mut self.be else { return Err("images need the GPU backend".into()) };
+        let img = crate::image::decode(bytes)?;
+        let t = std::time::Instant::now();
+        let e = Arc::new(m.encode_image(&img)?);
+        eprintln!("[normandy] image {}x{} -> {}x{} tokens in {:.0?}", img.w, img.h, e.nx, e.ny, t.elapsed());
+        if self.images.len() >= 16 {
+            self.images.remove(0);
+        }
+        self.images.push((h, e.clone()));
+        Ok(Item::Img(e, h as u32))
     }
 
     fn n_vocab(&self) -> usize {
@@ -183,6 +248,45 @@ impl Engine {
                 Ok(m.logits(&h[(toks.len() - 1) * d..], 1))
             }
         }
+    }
+
+    /// run rows [a, b) of the prompt (tokens / image rows) through the model; logits after the last one
+    fn forward_range(&mut self, items: &[Item], a: usize, b: usize) -> Result<Vec<f32>, String> {
+        let mut logits = vec![];
+        let mut row = 0usize; // first row of the current item
+        let mut toks: Vec<u32> = vec![];
+        for it in items {
+            let n = match it { Item::Tok(_) => 1, Item::Img(e, _) => e.nx * e.ny };
+            let (lo, hi) = (a.max(row), b.min(row + n));
+            if lo < hi {
+                match it {
+                    Item::Tok(t) => toks.push(*t),
+                    Item::Img(e, _) => {
+                        if !toks.is_empty() {
+                            logits = self.forward(&std::mem::take(&mut toks))?;
+                        }
+                        let Backend::Gpu(m, st) = &mut self.be else { return Err("images need the GPU backend".into()) };
+                        let d = e.rows.len() / (e.nx * e.ny);
+                        // M-RoPE: t = p0, h = p0 + row, w = p0 + column (p0 = rope position of the image's first row)
+                        let p0 = (st.pos - (lo - row)) as i64 + st.rope_delta;
+                        let mut p3 = Vec::with_capacity((hi - lo) * 3);
+                        for i in lo - row..hi - row {
+                            p3.extend_from_slice(&[p0 as i32, (p0 + (i / e.nx) as i64) as i32, (p0 + (i % e.nx) as i64) as i32]);
+                        }
+                        logits = m.forward_embd(st, &e.rows[(lo - row) * d..(hi - row) * d], Some(&p3), 1)?;
+                        if hi == row + n {
+                            // the image takes max(w, h) positions for w * h rows
+                            st.rope_delta += e.nx.max(e.ny) as i64 - (e.nx * e.ny) as i64;
+                        }
+                    }
+                }
+            }
+            row += n;
+        }
+        if !toks.is_empty() {
+            logits = self.forward(&toks)?;
+        }
+        Ok(logits)
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -220,9 +324,10 @@ impl Engine {
         Ok(ok)
     }
 
-    /// Bring the state to `prompt`, reusing the current state or a checkpoint whose tokens are a prefix of it.
-    /// Returns (logits after the last prompt token, number of reused tokens).
-    pub fn prefill(&mut self, prompt: &[u32]) -> Result<(Vec<f32>, usize), String> {
+    /// Bring the state to `items`, reusing the current state or a checkpoint whose rows are a prefix of it.
+    /// Returns (logits after the last prompt row, number of reused rows).
+    pub fn prefill(&mut self, items: &[Item]) -> Result<(Vec<f32>, usize), String> {
+        let prompt = item_keys(items);
         if prompt.is_empty() {
             return Err("empty prompt".into());
         }
@@ -232,7 +337,7 @@ impl Engine {
         let is_prefix = |a: &[u32], b: &[u32]| a.len() > b.len() && a[..b.len()] == *b;
         // identical to the last prompt (regenerate): its end checkpoint has the logits
         if let Some((t, Some(lg))) = &self.ckpt[CK_END] {
-            if t.as_slice() == prompt {
+            if *t == prompt {
                 let lg = lg.clone();
                 if self.restore_ckpt(CK_END)? {
                     return Ok((lg, prompt.len()));
@@ -240,11 +345,11 @@ impl Engine {
             }
         }
         let mut cached = 0;
-        if !self.tokens.is_empty() && is_prefix(prompt, &self.tokens) {
+        if !self.tokens.is_empty() && is_prefix(&prompt, &self.tokens) {
             cached = self.tokens.len();
         } else {
             let best = (0..self.ckpt.len())
-                .filter(|&k| matches!(&self.ckpt[k], Some((t, _)) if !t.is_empty() && is_prefix(prompt, t)))
+                .filter(|&k| matches!(&self.ckpt[k], Some((t, _)) if !t.is_empty() && is_prefix(&prompt, t)))
                 .max_by_key(|&k| self.ckpt[k].as_ref().unwrap().0.len());
             match best {
                 Some(k) if self.restore_ckpt(k)? => cached = self.tokens.len(),
@@ -261,15 +366,15 @@ impl Engine {
         // everything up to there and re-renders the rest (assistant turn with reasoning / tool calls)
         let cut = self.im_start.and_then(|im| prompt.iter().rposition(|&t| t == im)).filter(|&c| c > cached);
         if let Some(cut) = cut {
-            self.forward(&prompt[cached..cut])?;
+            self.forward_range(items, cached, cut)?;
             self.tokens = prompt[..cut].to_vec();
             self.save_ckpt(CK_TURN, None)?;
-            let logits = self.forward(&prompt[cut..])?;
+            let logits = self.forward_range(items, cut, prompt.len())?;
             self.tokens = prompt.to_vec();
             self.save_ckpt(CK_END, Some(logits.clone()))?;
             return Ok((logits, cached));
         }
-        let logits = self.forward(&prompt[cached..])?;
+        let logits = self.forward_range(items, cached, prompt.len())?;
         self.tokens = prompt.to_vec();
         self.save_ckpt(CK_END, Some(logits.clone()))?;
         Ok((logits, cached))
@@ -277,19 +382,25 @@ impl Engine {
 
     /// Generate after `prompt`; `on_token(id)` returns false to stop early.
     pub fn generate(&mut self, prompt: &[u32], s: &Sampling, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Stats, String> {
+        let items: Vec<Item> = prompt.iter().map(|&t| Item::Tok(t)).collect();
+        self.generate_items(&items, s, on_token)
+    }
+
+    pub fn generate_items(&mut self, items: &[Item], s: &Sampling, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Stats, String> {
         let t0 = std::time::Instant::now();
-        let (logits, cached) = self.prefill(prompt)?;
+        let (logits, cached) = self.prefill(items)?;
+        let prompt_len = item_keys(items).len();
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::prof::enabled() {
-            eprintln!("[prefill {} tokens]", prompt.len() - cached);
+            eprintln!("[prefill {} tokens]", prompt_len - cached);
             crate::prof::report();
             crate::prof::reset();
         }
         let t1 = std::time::Instant::now();
         let mut rng = Rng::new(s.seed);
         let v = self.n_vocab();
-        let mut st = Stats { prompt_tokens: prompt.len(), cached_tokens: cached, prompt_ms, gen_tokens: 0, gen_ms: 0.0, drafts: 0, accepted: 0, finish: "length" };
-        let max_new = s.max_tokens.min(self.n_ctx.saturating_sub(prompt.len() + 2));
+        let mut st = Stats { prompt_tokens: prompt_len, cached_tokens: cached, prompt_ms, gen_tokens: 0, gen_ms: 0.0, drafts: 0, accepted: 0, finish: "length" };
+        let max_new = s.max_tokens.min(self.n_ctx.saturating_sub(prompt_len + 2));
         let eot = self.tok.eot.clone();
         let mut next = sample(&logits, s, &mut rng);
         loop {

@@ -5,7 +5,7 @@
 //! std only: one thread per connection, one generation at a time (the engine is behind a mutex).
 
 use crate::chat::{self, ChatOpts, Piece, Splitter};
-use crate::engine::{Engine, Sampling, Stats};
+use crate::engine::{Engine, Item, Sampling, Stats};
 use crate::json::{obj, Json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +24,7 @@ struct Shared {
     cfg: ServerCfg,
     n_ctx: usize,
     backend: String,
+    vision: bool,
 }
 
 struct Req {
@@ -221,7 +222,8 @@ pub fn serve(engine: Engine, cfg: ServerCfg) -> Result<(), String> {
     let listener = TcpListener::bind(&addr).map_err(|e| format!("{addr}: {e}"))?;
     println!("[normandy] listening on http://{addr} (model {}, {backend}, ctx {n_ctx}{})", cfg.alias,
              if engine.spec { ", MTP speculative decoding" } else { "" });
-    let sh = Arc::new(Shared { engine: Mutex::new(engine), cfg, n_ctx, backend });
+    let vision = engine.has_vision();
+    let sh = Arc::new(Shared { engine: Mutex::new(engine), cfg, n_ctx, backend, vision });
     for conn in listener.incoming() {
         let Ok(mut s) = conn else { continue };
         let sh = sh.clone();
@@ -281,7 +283,7 @@ fn handle(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u16, String)
                 ("total_slots", Json::n(1.0)),
                 ("model_path", Json::s(&sh.cfg.model_path)),
                 ("model_alias", Json::s(&sh.cfg.alias)),
-                ("modalities", obj(vec![("vision", Json::Bool(false)), ("audio", Json::Bool(false))])),
+                ("modalities", obj(vec![("vision", Json::Bool(sh.vision)), ("audio", Json::Bool(false))])),
                 ("build_info", Json::s(&format!("normandy {} ({})", env!("CARGO_PKG_VERSION"), sh.backend))),
             ]);
             respond(s, 200, &j.dump());
@@ -328,14 +330,29 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
     let tools = b.get("tools").and_then(|t| t.arr());
     let opts = chat_opts(&b);
     let (prompt, images) = chat::render(msgs, tools, &opts).map_err(|e| (400, e))?;
-    if !images.is_empty() {
-        return Err((400, "this model is loaded without vision support (images are not supported yet)".into()));
+    if !images.is_empty() && !sh.vision {
+        return Err((400, "image input is not supported: this model is loaded without a vision encoder (start it with --mmproj)".into()));
     }
     let stream = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
     let include_usage = b.path(&["stream_options", "include_usage"]).and_then(|v| v.bool()).unwrap_or(false);
     let samp = sampling_from(&b, sh.n_ctx);
     let mut e = sh.engine.lock().unwrap();
     let ids = e.tok.encode(&prompt, true);
+    // <|image_pad|> placeholders -> the images' embedding rows, in order
+    let mut items: Vec<Item> = Vec::with_capacity(ids.len());
+    {
+        let pad = e.tok.token_id("<|image_pad|>");
+        let mut next_img = 0;
+        for &t in &ids {
+            if Some(t) == pad && next_img < images.len() {
+                let bytes = crate::image::data_url_bytes(&images[next_img]).map_err(|er| (400, format!("image {}: {er}", next_img + 1)))?;
+                items.push(e.image_item(&bytes).map_err(|er| (400, format!("image {}: {er}", next_img + 1)))?);
+                next_img += 1;
+            } else {
+                items.push(Item::Tok(t));
+            }
+        }
+    }
     let id = format!("chatcmpl-{}", now());
     let created = now() as f64;
     let model = sh.cfg.alias.clone();
@@ -369,7 +386,7 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
             }
             alive && !det.hit_stop
         };
-        e.generate(&ids, &samp, &mut on_tok).map_err(|er| (500, er))?
+        e.generate_items(&items, &samp, &mut on_tok).map_err(|er| (500, er))?
     };
     let rest = det.finish();
     if !rest.is_empty() {

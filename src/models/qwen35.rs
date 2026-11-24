@@ -32,6 +32,8 @@ pub struct Config {
     pub k_heads: usize,  // ssm.group_count
     pub v_heads: usize,  // ssm.time_step_rank
     pub n_vocab: usize,
+    /// M-RoPE sections (t, h, w) of the rotated pairs
+    pub rope_sections: [i32; 3],
 }
 
 impl Config {
@@ -59,6 +61,17 @@ impl Config {
             k_heads: k("ssm.group_count")? as usize,
             v_heads,
             n_vocab: g.tensor("token_embd.weight").map(|t| t.rows()).unwrap_or(0),
+            rope_sections: {
+                let mut sec = [11, 11, 10];
+                if let Some(crate::gguf::Value::Arr(v)) = g.kv.get(&format!("{a}.rope.dimension_sections")) {
+                    for (i, x) in v.iter().take(3).enumerate() {
+                        if let crate::gguf::Value::I32(n) = x {
+                            sec[i] = *n;
+                        }
+                    }
+                }
+                sec
+            },
         })
     }
     pub fn is_recurrent(&self, il: usize) -> bool {

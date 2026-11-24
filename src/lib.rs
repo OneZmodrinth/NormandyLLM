@@ -13,3 +13,4 @@ pub mod chat;
 pub mod engine;
 pub mod json;
 pub mod server;
+pub mod image;
