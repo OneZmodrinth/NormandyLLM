@@ -201,20 +201,51 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-/// value text of a <parameter=..> block -> JSON value (numbers/bools/objects if they parse, else a string)
-fn param_value(v: &str) -> Json {
+/// value text of a <parameter=..> block -> JSON value, by the type the tool's JSON schema declares for it (as
+/// llama.cpp's Qwen XML tool-call parser does); without a schema: JSON if it parses, else the raw string
+fn param_value(v: &str, ty: Option<&str>) -> Json {
     let t = v.trim();
-    if let Ok(j) = Json::parse(t) {
-        if !matches!(j, Json::Str(_)) {
-            return j;
+    let boolean = |x: &str| match x.to_ascii_lowercase().as_str() {
+        "true" => Some(Json::Bool(true)),
+        "false" => Some(Json::Bool(false)),
+        _ => None,
+    };
+    match ty {
+        Some("string") => Json::Str(v.to_string()),
+        Some("integer") | Some("number") => t.parse::<f64>().map(Json::Num).unwrap_or_else(|_| Json::Str(v.to_string())),
+        Some("boolean") => boolean(t).unwrap_or_else(|| Json::Str(v.to_string())),
+        Some("null") if t.eq_ignore_ascii_case("null") || t == "None" => Json::Null,
+        Some("array") | Some("object") => Json::parse(t)
+            .or_else(|_| Json::parse(&t.replace('\'', "\"").replace("True", "true").replace("False", "false").replace("None", "null")))
+            .unwrap_or_else(|_| Json::Str(v.to_string())),
+        _ => {
+            if let Ok(j) = Json::parse(t) {
+                if !matches!(j, Json::Str(_)) {
+                    return j;
+                }
+            }
+            if let Some(b) = boolean(t) {
+                return b;
+            }
+            Json::Str(v.to_string())
         }
     }
-    Json::Str(v.to_string())
+}
+
+/// declared JSON-schema type of parameter `p` of function `f` in the request's tools
+fn param_type<'a>(tools: Option<&'a [Json]>, f: &str, p: &str) -> Option<&'a str> {
+    let t = tools?.iter().find(|t| t.path(&["function", "name"]).or_else(|| t.get("name")).and_then(|n| n.str()) == Some(f))?;
+    let params = t.path(&["function", "parameters"]).or_else(|| t.get("parameters"))?;
+    match params.path(&["properties", p, "type"])? {
+        Json::Str(s) => Some(s.as_str()),
+        Json::Arr(a) => a.iter().filter_map(|x| x.str()).find(|x| *x != "null"),
+        _ => None,
+    }
 }
 
 /// `<tool_call>\n<function=NAME>\n<parameter=P>\nV\n</parameter>\n</function>\n</tool_call>` (also tolerates the
 /// JSON form {"name": .., "arguments": ..} inside <tool_call>)
-pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
+pub fn parse_tool_calls(text: &str, tools: Option<&[Json]>) -> Vec<ToolCall> {
     let mut out = vec![];
     let mut rest = text;
     while let Some(a) = rest.find("<tool_call>") {
@@ -239,7 +270,8 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
                 let mut val = &pa[val_start..vend];
                 val = val.strip_prefix('\n').unwrap_or(val);
                 val = val.strip_suffix('\n').unwrap_or(val);
-                args.push((pname, param_value(val)));
+                let ty = param_type(tools, &name, &pname);
+                args.push((pname, param_value(val, ty)));
                 ps = &pa[(vend + "</parameter>".len()).min(pa.len())..];
             }
             out.push(ToolCall { name, arguments: Json::Obj(args).dump() });

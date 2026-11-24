@@ -142,7 +142,7 @@ pub fn compile(src: &str, name: &str, cc: i32, defines: &[String]) -> Result<Vec
         let mut opts: Vec<CString> = vec![CString::new(format!("--gpu-architecture=compute_{cc}")).unwrap(),
                                           CString::new("-default-device").unwrap(),
                                           CString::new("-std=c++17").unwrap()];
-        if std::env::var("NORMANDY_NO_FASTMATH").is_err() {
+        if std::env::var("NORMANDY_FASTMATH").map(|v| v == "1").unwrap_or(false) {
             opts.push(CString::new("--use_fast_math").unwrap());
         }
         for d in defines {

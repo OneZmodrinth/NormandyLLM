@@ -54,7 +54,7 @@ pub fn device_count() -> usize {
 fn ptx_for(cc: i32) -> Result<Vec<u8>, String> {
     // cache by source hash + arch
     let mut h: u64 = 1469598103934665603;
-    let fm = if std::env::var("NORMANDY_NO_FASTMATH").is_ok() { "precise" } else { "fast" };
+    let fm = if std::env::var("NORMANDY_FASTMATH").map(|v| v == "1").unwrap_or(false) { "fast" } else { "precise" };
     let defs: Vec<String> = std::env::var("NORMANDY_CU_DEFINES").map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
     for b in KERNELS.bytes().chain(TABLES.bytes()).chain(fm.bytes()).chain(defs.join(",").bytes()) {
         h = (h ^ b as u64).wrapping_mul(1099511628211);

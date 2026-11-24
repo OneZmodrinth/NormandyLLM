@@ -202,7 +202,7 @@ impl Engine {
         let mut be = be;
         if let Backend::Gpu(m, _) = &mut be {
             // drafts over the frequent tokens (low ids of the byte-level BPE vocab) + the special tokens at the end
-            let k: usize = std::env::var("NORMANDY_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+            let k: usize = std::env::var("NORMANDY_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(98304);
             let first_special = tok.token_type.iter().enumerate().skip(k).find(|(_, &t)| t == 3 || t == 4).map(|(i, _)| i);
             if k > 0 && k < m.cfg.n_vocab {
                 if let Some(st) = first_special.filter(|&s| m.cfg.n_vocab - s <= 4096) {

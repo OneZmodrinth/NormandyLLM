@@ -393,7 +393,7 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
         sp.push(&rest, &mut pieces);
     }
     sp.finish(&mut pieces);
-    let calls = chat::parse_tool_calls(&sp.tool_text);
+    let calls = chat::parse_tool_calls(&sp.tool_text, tools);
     let finish = if !calls.is_empty() { "tool_calls" } else if det.hit_stop { "stop" } else { stats.finish };
     let usage = obj(vec![("prompt_tokens", Json::n(stats.prompt_tokens as f64)), ("completion_tokens", Json::n(stats.gen_tokens as f64)),
                          ("total_tokens", Json::n((stats.prompt_tokens + stats.gen_tokens) as f64)),
