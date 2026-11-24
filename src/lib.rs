@@ -9,3 +9,7 @@ pub mod cpu;
 pub mod prof;
 pub mod pool;
 pub mod cuda;
+pub mod chat;
+pub mod engine;
+pub mod json;
+pub mod server;

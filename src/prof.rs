@@ -46,3 +46,7 @@ pub fn report() {
     }
     let _ = BYTES.load(Ordering::Relaxed);
 }
+
+pub fn reset() {
+    TABLE.lock().unwrap().clear();
+}

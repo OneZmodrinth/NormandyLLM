@@ -59,7 +59,9 @@ fn ptx_for(cc: i32) -> Result<Vec<u8>, String> {
     for b in KERNELS.bytes().chain(TABLES.bytes()).chain(fm.bytes()).chain(defs.join(",").bytes()) {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
     }
-    let dir = std::env::var("HOME").map(|d| format!("{d}/.cache/normandy")).unwrap_or_else(|_| "/tmp/normandy".into());
+    let dir = std::env::var("NORMANDY_CACHE").ok()
+        .or_else(|| std::env::var("HOME").ok().map(|d| format!("{d}/.cache/normandy")))
+        .unwrap_or_else(|| "/tmp/normandy".into());
     let path = format!("{dir}/kernels-sm{cc}-{h:016x}.ptx");
     if let Ok(p) = std::fs::read(&path) {
         return Ok(p);
@@ -183,6 +185,10 @@ impl Device {
     }
 
     pub fn launch2(&mut self, name: &str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<(), String> {
+        self.launch3(name, (grid.0, grid.1, 1), block, smem, args)
+    }
+
+    pub fn launch3(&mut self, name: &str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<(), String> {
         // timing experiments: NORMANDY_SKIP=prefix1,prefix2 leaves those kernels out (results are garbage)
         static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         let skip = SKIP.get_or_init(|| std::env::var("NORMANDY_SKIP").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default());
@@ -204,7 +210,7 @@ impl Device {
         let prof = crate::prof::enabled() && std::env::var("NORMANDY_GPU_PROFILE").is_ok();
         let t = std::time::Instant::now();
         chk(drv(), unsafe {
-            (drv().cuLaunchKernel)(f, grid.0, grid.1, 1, block, 1, 1, smem, self.stream, ptrs.as_mut_ptr(), std::ptr::null_mut())
+            (drv().cuLaunchKernel)(f, grid.0, grid.1, grid.2, block, 1, 1, smem, self.stream, ptrs.as_mut_ptr(), std::ptr::null_mut())
         }, name)?;
         if prof {
             self.sync()?;

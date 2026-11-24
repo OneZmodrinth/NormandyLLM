@@ -1,0 +1,369 @@
+//! Chat formatting for Qwen3.5 (its Jinja chat template, re-implemented) and parsing of the model output into
+//! OpenAI-style reasoning_content / content / tool_calls.
+
+use crate::json::{obj, Json};
+
+pub struct ChatOpts {
+    pub enable_thinking: bool,
+    pub reasoning_effort: String, // xhigh (default), medium, low
+    pub preserve_thinking: Option<bool>,
+    pub add_generation_prompt: bool,
+}
+
+impl Default for ChatOpts {
+    fn default() -> Self {
+        ChatOpts { enable_thinking: true, reasoning_effort: "xhigh".into(), preserve_thinking: None, add_generation_prompt: true }
+    }
+}
+
+/// number of images in a message content (vision)
+pub fn content_text(c: Option<&Json>, images: &mut Vec<String>) -> String {
+    match c {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(Json::Arr(items)) => {
+            let mut o = String::new();
+            for it in items {
+                let ty = it.get("type").and_then(|t| t.str()).unwrap_or("");
+                if ty == "image_url" || ty == "image" || it.get("image_url").is_some() || it.get("image").is_some() {
+                    let url = it.path(&["image_url", "url"]).or_else(|| it.get("image_url")).or_else(|| it.get("image"))
+                        .and_then(|u| u.str()).unwrap_or("").to_string();
+                    images.push(url);
+                    o.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                } else if let Some(t) = it.get("text").and_then(|t| t.str()) {
+                    o.push_str(t);
+                }
+            }
+            o
+        }
+        Some(other) => other.dump(),
+    }
+}
+
+fn trim(s: &str) -> &str {
+    s.trim()
+}
+
+/// messages (OpenAI format) -> prompt text. Returns (prompt, image urls in order).
+pub fn render(messages: &[Json], tools: Option<&[Json]>, o: &ChatOpts) -> Result<(String, Vec<String>), String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let mut out = String::new();
+    let mut images = vec![];
+    let reasoning = if o.enable_thinking {
+        match o.reasoning_effort.as_str() {
+            "xhigh" | "" => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+            "low" => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+            "medium" => "",
+            e => return Err(format!("Unexpected reasoning effort {e}. Supported types are xhigh (default), medium, and low.")),
+        }
+    } else {
+        ""
+    };
+    let role = |m: &Json| m.get("role").and_then(|r| r.str()).unwrap_or("").to_string();
+    let first_system = role(&messages[0]) == "system";
+    let tools = tools.filter(|t| !t.is_empty());
+    if let Some(tools) = tools {
+        out.push_str("<|im_start|>system\n");
+        if !reasoning.is_empty() {
+            out.push_str(reasoning);
+            out.push_str("\n\n");
+        }
+        out.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for t in tools {
+            out.push('\n');
+            out.push_str(&t.dump_spaced());
+        }
+        out.push_str("\n</tools>");
+        out.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+        if first_system {
+            let mut im = vec![];
+            let c = content_text(messages[0].get("content"), &mut im);
+            let c = trim(&c);
+            if !c.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(c);
+            }
+        }
+        out.push_str("<|im_end|>\n");
+    } else if first_system {
+        let mut im = vec![];
+        let c = content_text(messages[0].get("content"), &mut im);
+        let c = trim(&c);
+        if !c.is_empty() {
+            out.push_str("<|im_start|>system\n");
+            if !reasoning.is_empty() {
+                out.push_str(reasoning);
+                out.push_str("\n\n");
+            }
+            out.push_str(c);
+            out.push_str("<|im_end|>\n");
+        } else if !reasoning.is_empty() {
+            out.push_str(&format!("<|im_start|>system\n{reasoning}<|im_end|>\n"));
+        }
+    } else if !reasoning.is_empty() {
+        out.push_str(&format!("<|im_start|>system\n{reasoning}<|im_end|>\n"));
+    }
+    // index of the last real user query (tool responses do not count)
+    let mut last_query = None;
+    for (i, m) in messages.iter().enumerate().rev() {
+        if role(m) == "user" {
+            let mut im = vec![];
+            let c = content_text(m.get("content"), &mut im);
+            let c = trim(&c);
+            if !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>")) {
+                last_query = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(last_query) = last_query else { return Err("No user query found in messages.".into()) };
+    for (i, m) in messages.iter().enumerate() {
+        let r = role(m);
+        let c = content_text(m.get("content"), &mut images);
+        let c = trim(&c).to_string();
+        match r.as_str() {
+            "system" => {
+                if i != 0 {
+                    return Err("System message must be at the beginning.".into());
+                }
+            }
+            "user" => out.push_str(&format!("<|im_start|>user\n{c}<|im_end|>\n")),
+            "assistant" => {
+                let rc = m.get("reasoning_content").and_then(|x| x.str()).unwrap_or("").trim().to_string();
+                if o.preserve_thinking.unwrap_or(true) || i > last_query {
+                    out.push_str(&format!("<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{c}"));
+                } else {
+                    out.push_str(&format!("<|im_start|>assistant\n{c}"));
+                }
+                if let Some(calls) = m.get("tool_calls").and_then(|t| t.arr()) {
+                    for (k, tc) in calls.iter().enumerate() {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(|n| n.str()).unwrap_or("");
+                        if k == 0 {
+                            if !c.trim().is_empty() {
+                                out.push_str(&format!("\n\n<tool_call>\n<function={name}>\n"));
+                            } else {
+                                out.push_str(&format!("<tool_call>\n<function={name}>\n"));
+                            }
+                        } else {
+                            out.push_str(&format!("\n<tool_call>\n<function={name}>\n"));
+                        }
+                        // arguments may be a JSON string (OpenAI) or an object
+                        let args = match f.get("arguments") {
+                            Some(Json::Str(s)) if !s.is_empty() => Json::parse(s).unwrap_or(Json::Null),
+                            Some(Json::Obj(o)) => Json::Obj(o.clone()),
+                            _ => Json::Null,
+                        };
+                        if let Some(kv) = args.obj() {
+                            for (an, av) in kv {
+                                out.push_str(&format!("<parameter={an}>\n"));
+                                match av {
+                                    Json::Str(s) => out.push_str(s),
+                                    v => out.push_str(&v.dump_spaced()),
+                                }
+                                out.push_str("\n</parameter>\n");
+                            }
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let prev_tool = i > 0 && role(&messages[i - 1]) == "tool";
+                if !prev_tool {
+                    out.push_str("<|im_start|>user");
+                }
+                out.push_str(&format!("\n<tool_response>\n{c}\n</tool_response>"));
+                let next_tool = i + 1 < messages.len() && role(&messages[i + 1]) == "tool";
+                if !next_tool {
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            other => return Err(format!("Unexpected message role {other}.")),
+        }
+    }
+    if o.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        out.push_str(if o.enable_thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" });
+    }
+    Ok((out, images))
+}
+
+// ------------------------------------------------------------------------------------------------ output parsing
+
+/// One parsed tool call (OpenAI shape: arguments as a JSON string).
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// value text of a <parameter=..> block -> JSON value (numbers/bools/objects if they parse, else a string)
+fn param_value(v: &str) -> Json {
+    let t = v.trim();
+    if let Ok(j) = Json::parse(t) {
+        if !matches!(j, Json::Str(_)) {
+            return j;
+        }
+    }
+    Json::Str(v.to_string())
+}
+
+/// `<tool_call>\n<function=NAME>\n<parameter=P>\nV\n</parameter>\n</function>\n</tool_call>` (also tolerates the
+/// JSON form {"name": .., "arguments": ..} inside <tool_call>)
+pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(a) = rest.find("<tool_call>") {
+        let body_start = a + "<tool_call>".len();
+        let (body, next) = match rest[body_start..].find("</tool_call>") {
+            Some(e) => (&rest[body_start..body_start + e], &rest[body_start + e + "</tool_call>".len()..]),
+            None => (&rest[body_start..], ""),
+        };
+        let b = body.trim();
+        if let Some(fs) = b.find("<function=") {
+            let after = &b[fs + "<function=".len()..];
+            let ne = after.find('>').unwrap_or(after.len());
+            let name = after[..ne].trim().to_string();
+            let mut args: Vec<(String, Json)> = vec![];
+            let mut ps = &after[(ne + 1).min(after.len())..];
+            while let Some(p) = ps.find("<parameter=") {
+                let pa = &ps[p + "<parameter=".len()..];
+                let pe = pa.find('>').unwrap_or(pa.len());
+                let pname = pa[..pe].trim().to_string();
+                let val_start = (pe + 1).min(pa.len());
+                let vend = pa[val_start..].find("</parameter>").map(|x| val_start + x).unwrap_or(pa.len());
+                let mut val = &pa[val_start..vend];
+                val = val.strip_prefix('\n').unwrap_or(val);
+                val = val.strip_suffix('\n').unwrap_or(val);
+                args.push((pname, param_value(val)));
+                ps = &pa[(vend + "</parameter>".len()).min(pa.len())..];
+            }
+            out.push(ToolCall { name, arguments: Json::Obj(args).dump() });
+        } else if let Ok(j) = Json::parse(b) {
+            let name = j.get("name").and_then(|n| n.str()).unwrap_or("").to_string();
+            let args = j.get("arguments").map(|a| match a {
+                Json::Str(s) => s.clone(),
+                v => v.dump(),
+            }).unwrap_or_else(|| "{}".into());
+            out.push(ToolCall { name, arguments: args });
+        }
+        rest = next;
+    }
+    out
+}
+
+/// Incremental splitter of the generated text: reasoning (up to </think>) / content / tool-call section.
+/// Markers that may still be incomplete at the end of the text are held back.
+pub struct Splitter {
+    in_think: bool,
+    in_tools: bool,
+    buf: String,
+    pub reasoning: String,
+    pub content: String,
+    pub tool_text: String,
+}
+
+pub enum Piece {
+    Reasoning(String),
+    Content(String),
+}
+
+impl Splitter {
+    pub fn new(thinking: bool) -> Splitter {
+        Splitter { in_think: thinking, in_tools: false, buf: String::new(), reasoning: String::new(), content: String::new(), tool_text: String::new() }
+    }
+
+    /// longest suffix of `s` that is a proper prefix of `m`
+    fn partial(s: &str, m: &str) -> usize {
+        (1..m.len().min(s.len() + 1)).rev().find(|&k| s.ends_with(&m[..k]) && s.is_char_boundary(s.len() - k)).unwrap_or(0)
+    }
+
+    pub fn push(&mut self, text: &str, out: &mut Vec<Piece>) {
+        self.buf.push_str(text);
+        loop {
+            if self.in_tools {
+                self.tool_text.push_str(&self.buf);
+                self.buf.clear();
+                return;
+            }
+            if self.in_think {
+                if let Some(p) = self.buf.find("</think>") {
+                    let r = self.buf[..p].to_string();
+                    if !r.is_empty() {
+                        self.reasoning.push_str(&r);
+                        out.push(Piece::Reasoning(r));
+                    }
+                    let mut rest = self.buf[p + "</think>".len()..].to_string();
+                    while rest.starts_with('\n') {
+                        rest.remove(0);
+                    }
+                    self.buf = rest;
+                    self.in_think = false;
+                    continue;
+                }
+                let keep = Self::partial(&self.buf, "</think>");
+                let emit = self.buf[..self.buf.len() - keep].to_string();
+                if !emit.is_empty() {
+                    self.reasoning.push_str(&emit);
+                    out.push(Piece::Reasoning(emit));
+                }
+                self.buf = self.buf[self.buf.len() - keep..].to_string();
+                return;
+            }
+            if let Some(p) = self.buf.find("<tool_call>") {
+                let c = self.buf[..p].trim_end().to_string();
+                if !c.is_empty() {
+                    self.content.push_str(&c);
+                    out.push(Piece::Content(c));
+                }
+                self.tool_text.push_str(&self.buf[p..]);
+                self.buf.clear();
+                self.in_tools = true;
+                return;
+            }
+            let keep = Self::partial(&self.buf, "<tool_call>");
+            let mut emit = self.buf[..self.buf.len() - keep].to_string();
+            if self.content.is_empty() {
+                // no leading whitespace at the start of the answer (after </think>)
+                let t = emit.trim_start().len();
+                if t == 0 && keep == 0 {
+                    self.buf.clear();
+                    return;
+                }
+                emit = emit[emit.len() - t..].to_string();
+            }
+            if !emit.is_empty() {
+                self.content.push_str(&emit);
+                out.push(Piece::Content(emit));
+            }
+            self.buf = self.buf[self.buf.len() - keep..].to_string();
+            return;
+        }
+    }
+
+    /// end of generation: flush held-back text
+    pub fn finish(&mut self, out: &mut Vec<Piece>) {
+        let rest = std::mem::take(&mut self.buf);
+        if rest.is_empty() {
+            return;
+        }
+        if self.in_tools {
+            self.tool_text.push_str(&rest);
+        } else if self.in_think {
+            self.reasoning.push_str(&rest);
+            out.push(Piece::Reasoning(rest));
+        } else {
+            self.content.push_str(&rest);
+            out.push(Piece::Content(rest));
+        }
+    }
+}
+
+pub fn tool_call_json(i: usize, id: &str, tc: &ToolCall) -> Json {
+    obj(vec![("index", Json::n(i as f64)), ("id", Json::s(id)), ("type", Json::s("function")),
+             ("function", obj(vec![("name", Json::s(&tc.name)), ("arguments", Json::s(&tc.arguments))]))])
+}

@@ -12,6 +12,9 @@ fn main() {
     // same GPU numbering as nvidia-smi
     std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     let a: Vec<String> = std::env::args().collect();
+    if a.len() >= 2 && a[1] == "serve" {
+        return serve_cmd(&a[2..]);
+    }
     if a.len() < 3 {
         usage();
     }
@@ -323,13 +326,13 @@ fn gputest(g: &'static Gguf) {
         let yb = dev.alloc(n * rows * 4).unwrap();
         dev.launch("quantize_q8", (nblk as u32).div_ceil(8), 256, 0, &[Arg::P(xb.ptr), Arg::P(qb.ptr), Arg::I(nblk as i32)]).unwrap();
         let v4 = n > 8;
-        let kname = if v4 { kname.replacen("mmvq_", "mmv4_", 1) } else if n <= 2 { kname.replacen("mmvq_", if n == 1 { "mmvq1_" } else { "mmvq2_" }, 1) } else { kname.to_string() };
+        let kname = if v4 { kname.replacen("mmvq_", "mmv4_", 1) } else if n <= 4 { kname.replacen("mmvq_", ["mmvr1_", "mmvr2_", "mmvr3_", "mmvr4_"][n - 1], 1) } else { kname.to_string() };
         let kname = kname.as_str();
-        let grid = if v4 { ((rows as u32).div_ceil(128), (n as u32).div_ceil(64)) } else { (normandy::cuda::mmvq_grid(rows), 1) };
+        let grid = if v4 { ((rows as u32).div_ceil(128), (n as u32).div_ceil(64)) } else if n <= 4 { ((rows as u32).div_ceil(16), 1) } else { (normandy::cuda::mmvq_grid(rows), 1) };
         if v4 {
             dev.launch("quantize_q8k", ((n * w.cols / 256) as u32).div_ceil(8), 256, 0, &[Arg::P(xb.ptr), Arg::P(qb.ptr), Arg::I((n * w.cols / 256) as i32)]).unwrap();
         }
-        dev.launch2(kname, grid, 256, if v4 { normandy::cuda::v4_smem(t.ty) } else if n <= 2 { (n * w.cols / 32 * 40) as u32 } else { 0 }, &[Arg::P(wb.ptr), Arg::I(rows as i32), Arg::I((w.cols / 256) as i32),
+        dev.launch2(kname, grid, 256, if v4 { normandy::cuda::v4_smem(t.ty) } else { 0 }, &[Arg::P(wb.ptr), Arg::I(rows as i32), Arg::I((w.cols / 256) as i32),
                    Arg::P(qb.ptr), Arg::P(yb.ptr), Arg::I(n as i32)]).unwrap();
         let mut yg = vec![0f32; n * rows];
         dev.read_f32(&yb, 0, &mut yg).unwrap();
@@ -507,8 +510,10 @@ fn gpubench(g: &'static Gguf) {
         }
         let Some(k) = mmvq_name(t.ty) else { continue };
         let nt: usize = std::env::var("GBN").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let v4b = nt > 1;
-        let k1 = if nt == 1 { k.replacen("mmvq_", "mmvq1_", 1) } else { k.replacen("mmvq_", "mmv4_", 1) };
+        let v4b = nt > 4 || std::env::var("GBV").is_ok();
+        let gv = std::env::var("GBG").is_ok() && nt > 1;
+        let rv = std::env::var("GBR").ok().and_then(|v| v.parse::<u32>().ok());
+        let k1 = if rv.is_some() { k.replacen("mmvq_", ["mmvr1_", "mmvr2_", "mmvr3_", "mmvr4_"][nt - 1], 1) } else if v4b { k.replacen("mmvq_", "mmv4_", 1) } else if gv { k.replacen("mmvq_", ["", "mmvg2_", "mmvg3_", "mmvg4_"][nt - 1], 1) } else if nt <= 4 { k.replacen("mmvq_", ["mmvq1_", "mmvq2_", "mmvq3_", "mmvq4_"][nt - 1], 1) } else { k.replacen("mmvq_", "mmv4_", 1) };
         let k = k1.as_str();
         let w = Weight::from(g, t);
         let wb = dev.upload(&normandy::cuda::repack(w.ty, w.data)).unwrap();
@@ -518,19 +523,23 @@ fn gpubench(g: &'static Gguf) {
         let yb = dev.alloc(nt * w.rows * 4).unwrap();
         dev.launch("quantize_q8", ((nt * w.cols / 32) as u32).div_ceil(8), 256, 0, &[Arg::P(xb.ptr), Arg::P(qb.ptr), Arg::I((nt * w.cols / 32) as i32)]).unwrap();
         let args = [Arg::P(wb.ptr), Arg::I(w.rows as i32), Arg::I((w.cols / 256) as i32), Arg::P(qb.ptr), Arg::P(yb.ptr), Arg::I(nt as i32)];
-        let grid = if nt == 1 { (normandy::cuda::mmvq_grid(w.rows), 1) } else { ((w.rows as u32).div_ceil(128), (nt as u32).div_ceil(64)) };
+        let grid = if let Some(r) = rv { (((w.rows as u32).div_ceil(8 * r)).min(std::env::var("GBB").ok().and_then(|v| v.parse().ok()).unwrap_or(100000)), 1) } else if !v4b { (normandy::cuda::mmvq_grid(w.rows), 1) } else { ((w.rows as u32).div_ceil(128), (nt as u32).div_ceil(64)) };
         let blk = 256;
-        let smem = if v4b { normandy::cuda::v4_smem(t.ty) } else { (w.cols / 32 * 40) as u32 };
+        let smem = if v4b { normandy::cuda::v4_smem(t.ty) } else if gv || rv.is_some() { 0 } else { (nt * w.cols / 32 * 40) as u32 };
         if v4b && nt > 1 {
             dev.launch("quantize_q8k", ((nt * w.cols / 256) as u32).div_ceil(8), 256, 0, &[Arg::P(xb.ptr), Arg::P(qb.ptr), Arg::I((nt * w.cols / 256) as i32)]).unwrap();
         }
         dev.launch2(k, grid, blk, smem, &args).unwrap();
         dev.sync().unwrap();
-        for _ in 0..20 {
-            dev.launch2(k, grid, blk, smem, &args).unwrap();
+        // warm up until the clocks are up (~0.4 s), then measure
+        let tw = std::time::Instant::now();
+        while tw.elapsed().as_secs_f64() < 0.4 {
+            for _ in 0..20 {
+                dev.launch2(k, grid, blk, smem, &args).unwrap();
+            }
+            dev.sync().unwrap();
         }
-        dev.sync().unwrap();
-        let reps = 50;
+        let reps = 200;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
             dev.launch2(k, grid, blk, smem, &args).unwrap();
@@ -538,5 +547,46 @@ fn gpubench(g: &'static Gguf) {
         dev.sync().unwrap();
         let dt = t0.elapsed().as_secs_f64() / reps as f64;
         println!("{:8} {:28} {:6}x{:<6} {:7.1} us  {:6.1} GB/s  {:8.0} tok/s", t.ty.name(), t.name, w.rows, w.cols, dt * 1e6, w.data.len() as f64 / dt / 1e9, nt as f64 / dt);
+    }
+}
+
+/// normandy serve -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--alias name] [--cpu] [--no-spec] [-t threads]
+fn serve_cmd(args: &[String]) {
+    let mut model = String::new();
+    let (mut host, mut port, mut ctx, mut alias, mut cpu, mut spec) = ("127.0.0.1".to_string(), 8080u16, 16384usize, String::new(), false, true);
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "-m" | "--model" => { model = v; i += 1; }
+            "--host" => { host = v; i += 1; }
+            "--port" => { port = v.parse().unwrap_or(8080); i += 1; }
+            "-c" | "--ctx-size" => { ctx = v.parse().unwrap_or(16384); i += 1; }
+            "--alias" | "-a" => { alias = v; i += 1; }
+            "-t" | "--threads" => { std::env::set_var("NORMANDY_THREADS", &v); i += 1; }
+            "--cpu" => cpu = true,
+            "--no-spec" => spec = false,
+            other => eprintln!("[normandy] ignoring argument {other}"),
+        }
+        i += 1;
+    }
+    if model.is_empty() {
+        eprintln!("normandy serve -m <model.gguf> [--host H] [--port P] [-c CTX] [--alias NAME] [--cpu] [--no-spec]");
+        std::process::exit(2);
+    }
+    if ctx == 0 {
+        ctx = 16384;
+    }
+    let g: &'static Gguf = Box::leak(Box::new(Gguf::open(Path::new(&model)).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) })));
+    let t0 = std::time::Instant::now();
+    let engine = normandy::engine::Engine::new(g, ctx, cpu, spec).unwrap_or_else(|e| { eprintln!("[normandy] load failed: {e}"); std::process::exit(1) });
+    println!("[normandy] model loaded in {:.1?} on {}", t0.elapsed(), engine.backend_name());
+    if alias.is_empty() {
+        alias = Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
+    }
+    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model };
+    if let Err(e) = normandy::server::serve(engine, cfg) {
+        eprintln!("[normandy] {e}");
+        std::process::exit(1);
     }
 }

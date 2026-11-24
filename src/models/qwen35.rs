@@ -112,6 +112,7 @@ pub struct Model {
 }
 
 /// Per-sequence state: KV cache for attention layers, conv + delta state for linear layers.
+#[derive(Clone)]
 pub struct State {
     pub pos: usize,
     kv: Vec<(Vec<f32>, Vec<f32>)>, // per layer (keys, values): [pos][kv_head][head_dim]
