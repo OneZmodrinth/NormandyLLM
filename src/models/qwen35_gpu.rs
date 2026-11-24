@@ -114,12 +114,15 @@ pub struct GpuState {
     pub mtp_pos: usize,
     h_last: Option<Buf>,
     h_pending: bool,
-    /// prompt cache: recurrent state + MTP position at the end of the last prompt
+    /// prompt cache checkpoints (PS_SLOTS): recurrent state + MTP position, e.g. at the start of the last assistant
+    /// turn and at the end of the last prompt (the KV cache needs no copy: later rows are simply overwritten)
     conv_ps: Vec<Option<Buf>>,
     ssm_ps: Vec<Option<Buf>>,
     h_last_ps: Option<Buf>,
-    ps_meta: Option<(usize, usize, bool)>, // pos, mtp_pos, h_pending
+    ps_meta: [Option<(usize, usize, bool)>; PS_SLOTS], // pos, mtp_pos, h_pending
 }
+
+pub const PS_SLOTS: usize = 2;
 
 /// Can this model run on the GPU backend? (architecture + a kernel for every matrix type)
 pub fn supported(g: &Gguf) -> Result<(), String> {
@@ -194,7 +197,7 @@ impl GpuModel {
         let kv_q8 = cfg.head_dim == 256 && std::env::var("NORMANDY_KV").map(|v| v != "f16").unwrap_or(true);
         let kv_per_tok = cfg.n_head_kv * kv_row_bytes(kv_q8, cfg.head_dim) * 2; // K + V
         let max_draft: usize = std::env::var("NORMANDY_DRAFT").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 4);
-        let state_per_layer = (2 + max_draft) * (cfg.v_heads * cfg.k_dim * cfg.v_dim() * 4 + (cfg.d_conv - 1) * cfg.conv_ch() * 4);
+        let state_per_layer = (1 + PS_SLOTS + max_draft) * (cfg.v_heads * cfg.k_dim * cfg.v_dim() * 4 + (cfg.d_conv - 1) * cfg.conv_ch() * 4);
         let scratch_bytes = 180 << 20;
         // repacked weights are a few % larger than in the file (pad bytes per block)
         let wb = |b: usize| b + b / 25;
@@ -383,7 +386,7 @@ impl GpuModel {
     pub fn new_state(&self) -> Result<GpuState, String> {
         let c = &self.cfg;
         let mut st = GpuState { pos: 0, kv: vec![], conv: vec![], ssm: vec![], conv_snap: vec![], ssm_snap: vec![], mtp_kv: None, mtp_pos: 0,
-                                h_last: None, h_pending: false, conv_ps: vec![], ssm_ps: vec![], h_last_ps: None, ps_meta: None };
+                                h_last: None, h_pending: false, conv_ps: vec![], ssm_ps: vec![], h_last_ps: None, ps_meta: [None; PS_SLOTS] };
         let kvb = self.max_ctx * c.n_head_kv * kv_row_bytes(self.kv_q8, c.head_dim);
         for (il, l) in self.layers.iter().enumerate() {
             let d = &self.devs[l.dev];
@@ -398,8 +401,8 @@ impl GpuModel {
                 let spec = self.mtp.is_some();
                 st.conv_snap.push(if spec { Some(d.alloc(cb * self.max_draft)?) } else { None });
                 st.ssm_snap.push(if spec { Some(d.alloc(sb * self.max_draft)?) } else { None });
-                st.conv_ps.push(Some(d.alloc(cb)?));
-                st.ssm_ps.push(Some(d.alloc(sb)?));
+                st.conv_ps.push(Some(d.alloc(cb * PS_SLOTS)?));
+                st.ssm_ps.push(Some(d.alloc(sb * PS_SLOTS)?));
                 st.kv.push(None);
             } else {
                 st.kv.push(Some((d.alloc(kvb)?, d.alloc(kvb)?)));
@@ -414,7 +417,7 @@ impl GpuModel {
         if self.mtp.is_some() {
             st.mtp_kv = Some((self.devs[0].alloc(kvb)?, self.devs[0].alloc(kvb)?));
             st.h_last = Some(self.devs[0].alloc(c.n_embd * 4)?);
-            st.h_last_ps = Some(self.devs[0].alloc(c.n_embd * 4)?);
+            st.h_last_ps = Some(self.devs[0].alloc(c.n_embd * 4 * PS_SLOTS)?);
         }
         for d in &self.devs {
             d.sync()?;
@@ -852,42 +855,43 @@ impl GpuModel {
         Ok(())
     }
 
-    /// prompt cache: remember the state as it is now (end of a prompt)
-    pub fn save_prompt(&mut self, st: &mut GpuState) -> Result<(), String> {
+    /// prompt cache: remember the state as it is now in checkpoint `slot`
+    pub fn save_prompt(&mut self, st: &mut GpuState, slot: usize) -> Result<(), String> {
         for il in 0..self.cfg.n_layer {
             let d = &self.devs[self.layers[il].dev];
             if let (Some(a), Some(b)) = (&st.conv[il], &st.conv_ps[il]) {
-                d.copy(b.ptr, a.ptr, a.bytes)?;
+                d.copy(b.ptr + (slot * a.bytes) as u64, a.ptr, a.bytes)?;
             }
             if let (Some(a), Some(b)) = (&st.ssm[il], &st.ssm_ps[il]) {
-                d.copy(b.ptr, a.ptr, a.bytes)?;
+                d.copy(b.ptr + (slot * a.bytes) as u64, a.ptr, a.bytes)?;
             }
         }
         if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
-            self.devs[0].copy(b.ptr, a.ptr, a.bytes)?;
+            self.devs[0].copy(b.ptr + (slot * a.bytes) as u64, a.ptr, a.bytes)?;
         }
-        st.ps_meta = Some((st.pos, st.mtp_pos, st.h_pending));
+        st.ps_meta[slot] = Some((st.pos, st.mtp_pos, st.h_pending));
         Ok(())
     }
 
-    /// prompt cache: back to the saved state (KV rows beyond it are simply overwritten later)
-    pub fn restore_prompt(&mut self, st: &mut GpuState) -> Result<bool, String> {
-        let Some((pos, mpos, hp)) = st.ps_meta else { return Ok(false) };
+    /// prompt cache: back to checkpoint `slot` (KV rows beyond it are simply overwritten later)
+    pub fn restore_prompt(&mut self, st: &mut GpuState, slot: usize) -> Result<bool, String> {
+        let Some((pos, mpos, hp)) = st.ps_meta[slot] else { return Ok(false) };
         for il in 0..self.cfg.n_layer {
             let d = &self.devs[self.layers[il].dev];
             if let (Some(a), Some(b)) = (&st.conv[il], &st.conv_ps[il]) {
-                d.copy(a.ptr, b.ptr, a.bytes)?;
+                d.copy(a.ptr, b.ptr + (slot * a.bytes) as u64, a.bytes)?;
             }
             if let (Some(a), Some(b)) = (&st.ssm[il], &st.ssm_ps[il]) {
-                d.copy(a.ptr, b.ptr, a.bytes)?;
+                d.copy(a.ptr, b.ptr + (slot * a.bytes) as u64, a.bytes)?;
             }
         }
         if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
-            self.devs[0].copy(a.ptr, b.ptr, a.bytes)?;
+            self.devs[0].copy(a.ptr, b.ptr + (slot * a.bytes) as u64, a.bytes)?;
         }
         st.pos = pos;
         st.mtp_pos = mpos;
         st.h_pending = hp;
         Ok(true)
     }
+
 }

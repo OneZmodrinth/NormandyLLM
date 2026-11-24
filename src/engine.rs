@@ -9,7 +9,7 @@ use crate::tokenizer::Tokenizer;
 
 pub enum Backend {
     Gpu(Box<GpuModel>, Box<GpuState>),
-    Cpu(Box<Model>, Box<State>, Option<Box<State>>),
+    Cpu(Box<Model>, Box<State>, Vec<Option<Box<State>>>),
 }
 
 #[derive(Clone, Debug)]
@@ -127,10 +127,16 @@ pub struct Engine {
     pub spec: bool,
     pub max_draft: usize,
     pub pmin: f32,
-    /// tokens represented by the current state, and by the prompt snapshot
+    /// tokens represented by the current state
     tokens: Vec<u32>,
-    snap_tokens: Vec<u32>,
+    /// prompt cache checkpoints: tokens they represent (+ the logits after them for the end-of-prompt one)
+    ckpt: Vec<Option<(Vec<u32>, Option<Vec<f32>>)>>,
+    im_start: Option<u32>,
 }
+
+/// checkpoint slots: start of the last turn of the previous prompt, end of the previous prompt
+const CK_TURN: usize = 0;
+const CK_END: usize = 1;
 
 impl Engine {
     pub fn new(g: &'static Gguf, n_ctx: usize, cpu: bool, spec: bool) -> Result<Engine, String> {
@@ -144,13 +150,14 @@ impl Engine {
         } else {
             let m = Model::load(g)?;
             let st = m.new_state();
-            Backend::Cpu(Box::new(m), Box::new(st), None)
+            Backend::Cpu(Box::new(m), Box::new(st), vec![None, None])
         };
         let spec = spec && matches!(&be, Backend::Gpu(m, _) if m.has_mtp());
         let n_ctx = match &be { Backend::Gpu(m, _) => m.max_ctx, _ => n_ctx };
         let max_draft = match &be { Backend::Gpu(m, _) => m.max_draft, _ => 1 };
         let pmin = std::env::var("NORMANDY_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.65);
-        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], snap_tokens: vec![] })
+        let im_start = tok.token_id("<|im_start|>");
+        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start })
     }
 
     pub fn backend_name(&self) -> String {
@@ -187,19 +194,19 @@ impl Engine {
         Ok(())
     }
 
-    fn save_snapshot(&mut self) -> Result<(), String> {
+    fn save_ckpt(&mut self, slot: usize, logits: Option<Vec<f32>>) -> Result<(), String> {
         match &mut self.be {
-            Backend::Gpu(m, st) => m.save_prompt(st)?,
-            Backend::Cpu(_, st, snap) => *snap = Some(st.clone()),
+            Backend::Gpu(m, st) => m.save_prompt(st, slot)?,
+            Backend::Cpu(_, st, snap) => snap[slot] = Some(st.clone()),
         }
-        self.snap_tokens = self.tokens.clone();
+        self.ckpt[slot] = Some((self.tokens.clone(), logits));
         Ok(())
     }
 
-    fn restore_snapshot(&mut self) -> Result<bool, String> {
+    fn restore_ckpt(&mut self, slot: usize) -> Result<bool, String> {
         let ok = match &mut self.be {
-            Backend::Gpu(m, st) => m.restore_prompt(st)?,
-            Backend::Cpu(_, st, snap) => match snap {
+            Backend::Gpu(m, st) => m.restore_prompt(st, slot)?,
+            Backend::Cpu(_, st, snap) => match &snap[slot] {
                 Some(s) => {
                     **st = (**s).clone();
                     true
@@ -208,12 +215,13 @@ impl Engine {
             },
         };
         if ok {
-            self.tokens = self.snap_tokens.clone();
+            self.tokens = self.ckpt[slot].as_ref().unwrap().0.clone();
         }
         Ok(ok)
     }
 
-    /// Bring the state to `prompt` (reusing what is cached), returns (logits of the last prompt token, cached tokens).
+    /// Bring the state to `prompt`, reusing the current state or a checkpoint whose tokens are a prefix of it.
+    /// Returns (logits after the last prompt token, number of reused tokens).
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<(Vec<f32>, usize), String> {
         if prompt.is_empty() {
             return Err("empty prompt".into());
@@ -221,18 +229,49 @@ impl Engine {
         if prompt.len() + 1 >= self.n_ctx {
             return Err(format!("the prompt ({} tokens) does not fit into the context ({} tokens)", prompt.len(), self.n_ctx));
         }
-        let starts = |a: &[u32], b: &[u32]| a.len() > b.len() && a[..b.len()] == *b;
+        let is_prefix = |a: &[u32], b: &[u32]| a.len() > b.len() && a[..b.len()] == *b;
+        // identical to the last prompt (regenerate): its end checkpoint has the logits
+        if let Some((t, Some(lg))) = &self.ckpt[CK_END] {
+            if t.as_slice() == prompt {
+                let lg = lg.clone();
+                if self.restore_ckpt(CK_END)? {
+                    return Ok((lg, prompt.len()));
+                }
+            }
+        }
         let mut cached = 0;
-        if !self.tokens.is_empty() && starts(prompt, &self.tokens) {
+        if !self.tokens.is_empty() && is_prefix(prompt, &self.tokens) {
             cached = self.tokens.len();
-        } else if !self.snap_tokens.is_empty() && starts(prompt, &self.snap_tokens) && self.restore_snapshot()? {
-            cached = self.snap_tokens.len();
         } else {
-            self.reset()?;
+            let best = (0..self.ckpt.len())
+                .filter(|&k| matches!(&self.ckpt[k], Some((t, _)) if !t.is_empty() && is_prefix(prompt, t)))
+                .max_by_key(|&k| self.ckpt[k].as_ref().unwrap().0.len());
+            match best {
+                Some(k) if self.restore_ckpt(k)? => cached = self.tokens.len(),
+                _ => self.reset()?,
+            }
+        }
+        // rows from `cached` on get rewritten: checkpoints beyond that point lose their KV rows
+        for c in self.ckpt.iter_mut() {
+            if matches!(c, Some((t, _)) if t.len() > cached) {
+                *c = None;
+            }
+        }
+        // checkpoint at the start of the last turn (before the last <|im_start|>): the next request usually repeats
+        // everything up to there and re-renders the rest (assistant turn with reasoning / tool calls)
+        let cut = self.im_start.and_then(|im| prompt.iter().rposition(|&t| t == im)).filter(|&c| c > cached);
+        if let Some(cut) = cut {
+            self.forward(&prompt[cached..cut])?;
+            self.tokens = prompt[..cut].to_vec();
+            self.save_ckpt(CK_TURN, None)?;
+            let logits = self.forward(&prompt[cut..])?;
+            self.tokens = prompt.to_vec();
+            self.save_ckpt(CK_END, Some(logits.clone()))?;
+            return Ok((logits, cached));
         }
         let logits = self.forward(&prompt[cached..])?;
         self.tokens = prompt.to_vec();
-        self.save_snapshot()?;
+        self.save_ckpt(CK_END, Some(logits.clone()))?;
         Ok((logits, cached))
     }
 
