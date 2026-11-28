@@ -14,3 +14,4 @@ pub mod engine;
 pub mod json;
 pub mod server;
 pub mod image;
+pub mod dio;

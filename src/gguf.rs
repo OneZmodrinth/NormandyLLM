@@ -75,6 +75,8 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     pub ty: GType,
     pub offset: u64,
+    /// which file of a split model (0 = the file that was opened)
+    pub shard: u16,
 }
 
 impl TensorInfo {
@@ -175,6 +177,38 @@ pub struct Gguf {
     pub tensors: Vec<TensorInfo>,
     by_name: HashMap<String, usize>,
     pub data_offset: usize,
+    /// the other files of a split model (`-00002-of-00010.gguf` ...): mapping, data offset, path
+    pub shards: Vec<(Mmap, usize, std::path::PathBuf)>,
+}
+
+/// One GGUF file: header parsed, data mapped.
+struct Part {
+    map: Mmap,
+    kv: HashMap<String, Value>,
+    tensors: Vec<TensorInfo>,
+    data_offset: usize,
+}
+
+/// Directories searched for the files of a split model besides the first file's own directory:
+/// NORMANDY_DATA_DIRS=/mnt/a:/mnt/b lets single shards live on other disks (move a file, done).
+pub fn data_dirs(first: &Path) -> Vec<std::path::PathBuf> {
+    let mut v = vec![first.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ".".into())];
+    if let Ok(s) = std::env::var("NORMANDY_DATA_DIRS") {
+        v.extend(s.split(':').filter(|x| !x.is_empty()).map(std::path::PathBuf::from));
+    }
+    v
+}
+
+/// `name-00001-of-00010.gguf` -> (`name-`, 10)
+fn split_pattern(path: &Path) -> Option<(String, String, usize)> {
+    let f = path.file_name()?.to_str()?;
+    let stem = f.strip_suffix(".gguf")?;
+    let (head, tail) = stem.rsplit_once("-of-")?;
+    let (prefix, no) = head.rsplit_once('-')?;
+    if no.len() != 5 || tail.len() != 5 || !no.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((format!("{prefix}-"), format!("-of-{tail}.gguf"), tail.parse().ok()?))
 }
 
 struct Cur<'a> {
@@ -229,8 +263,8 @@ impl<'a> Cur<'a> {
     }
 }
 
-impl Gguf {
-    pub fn open(path: &Path) -> Result<Gguf, String> {
+impl Part {
+    fn open(path: &Path, shard: u16) -> Result<Part, String> {
         let map = Mmap::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let b = map.bytes();
         let mut c = Cur { b, p: 0 };
@@ -260,12 +294,75 @@ impl Gguf {
             let tid = c.u32()?;
             let ty = GType::from_id(tid).ok_or_else(|| format!("tensor {name}: ggml type {tid} is not supported"))?;
             let offset = c.u64()?;
-            tensors.push(TensorInfo { name, dims, ty, offset });
+            tensors.push(TensorInfo { name, dims, ty, offset, shard });
         }
         let align = kv.get("general.alignment").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
         let data_offset = c.p.div_ceil(align) * align;
+        Ok(Part { map, kv, tensors, data_offset })
+    }
+}
+
+impl Gguf {
+    /// Opens a GGUF file; for a split model (`...-00001-of-000NN.gguf`) also every other part, looked up in the
+    /// first file's directory and in NORMANDY_DATA_DIRS, so parts can be spread over several disks.
+    pub fn open(path: &Path) -> Result<Gguf, String> {
+        let first = Part::open(path, 0)?;
+        let mut tensors = first.tensors;
+        let mut shards = Vec::new();
+        let count = first.kv.get("split.count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        if count > 1 {
+            let (prefix, suffix, n) = split_pattern(path).ok_or_else(|| {
+                format!("{} is part of a {count}-file model but its name has no -00001-of-000NN pattern", path.display())
+            })?;
+            if n != count {
+                return Err(format!("{}: file name says {n} parts, metadata says {count}", path.display()));
+            }
+            let dirs = data_dirs(path);
+            let mut missing = Vec::new();
+            for i in 2..=count {
+                let fname = format!("{prefix}{i:05}{suffix}");
+                let Some(p) = dirs.iter().map(|d| d.join(&fname)).find(|p| p.exists()) else {
+                    missing.push(fname);
+                    continue;
+                };
+                let part = Part::open(&p, (i - 1) as u16)?;
+                tensors.extend(part.tensors);
+                shards.push((part.map, part.data_offset, p));
+            }
+            if !missing.is_empty() {
+                return Err(format!("split model: missing {} (searched {})", missing.join(", "),
+                    dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
+            }
+            let want = first.kv.get("split.tensors.count").and_then(|v| v.as_u64()).unwrap_or(tensors.len() as u64);
+            if want as usize != tensors.len() {
+                return Err(format!("split model: {} tensors found, metadata says {want}", tensors.len()));
+            }
+        }
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Gguf { map, kv, tensors, by_name, data_offset })
+        Ok(Gguf { map: first.map, kv: first.kv, tensors, by_name, data_offset: first.data_offset, shards })
+    }
+
+    /// mapping and data offset of a shard
+    fn part(&self, shard: u16) -> (&Mmap, usize) {
+        if shard == 0 { (&self.map, self.data_offset) } else { let s = &self.shards[shard as usize - 1]; (&s.0, s.1) }
+    }
+
+    /// file path of a tensor's shard (None = the opened file)
+    pub fn shard_path(&self, t: &TensorInfo) -> Option<&Path> {
+        (t.shard > 0).then(|| self.shards[t.shard as usize - 1].2.as_path())
+    }
+
+    /// byte offset of a tensor inside its shard file (for direct reads that bypass the mapping)
+    pub fn file_offset(&self, t: &TensorInfo) -> u64 {
+        self.part(t.shard).1 as u64 + t.offset
+    }
+
+    /// drop tensor data from the mapping and the page cache (see Mmap::release), whichever shard holds it
+    pub fn release(&self, data: &[u8]) {
+        self.map.release(data);
+        for s in &self.shards {
+            s.0.release(data);
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -285,7 +382,8 @@ impl Gguf {
     }
     /// raw bytes of a tensor inside the mapping
     pub fn data(&self, t: &TensorInfo) -> &[u8] {
-        let s = self.data_offset + t.offset as usize;
-        &self.map.bytes()[s..s + t.nbytes()]
+        let (m, off) = self.part(t.shard);
+        let s = off + t.offset as usize;
+        &m.bytes()[s..s + t.nbytes()]
     }
 }

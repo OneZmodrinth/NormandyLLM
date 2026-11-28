@@ -28,6 +28,8 @@ pub struct Tokenizer {
 enum Pre {
     Qwen35,
     Qwen2,
+    /// DeepSeek-V3 family (deepseek-v3, joyai-llm, hunyuan-dense): three regexes applied one after another
+    DeepSeek3,
 }
 
 fn bytes_to_unicode() -> [char; 256] {
@@ -201,6 +203,135 @@ fn pre_split(s: &str, pre: Pre) -> Vec<(usize, usize)> {
     out
 }
 
+// ---- DeepSeek-V3 pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM / JOYAI_LLM):
+//   1. \p{N}{1,3}
+//   2. [一-龥぀-ゟ゠-ヿ]+
+//   3. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*
+//      |\s*[\r\n]+|\s+(?!\S)|\s+
+// Each regex splits the pieces of the previous one; text between matches stays a piece of its own.
+
+/// \p{P} or \p{S}: all ASCII punctuation; elsewhere anything that is not a letter, mark, number, space or control
+fn is_ps(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_punctuation();
+    }
+    !(c.is_alphabetic() || c.is_numeric() || c.is_whitespace() || c.is_control() || is_mark(c))
+}
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FA5 | 0x3040..=0x309F | 0x30A0..=0x30FF)
+}
+
+/// pieces of [a, b) (char indices) by a matcher: `m(i)` = end of a match starting at i, or 0
+fn split_by(a: usize, b: usize, m: &dyn Fn(usize, usize) -> usize, out: &mut Vec<(usize, usize)>) {
+    let (mut i, mut gap) = (a, a);
+    while i < b {
+        let e = m(i, b);
+        if e > i {
+            if gap < i {
+                out.push((gap, i));
+            }
+            out.push((i, e));
+            i = e;
+            gap = e;
+        } else {
+            i += 1;
+        }
+    }
+    if gap < b {
+        out.push((gap, b));
+    }
+}
+
+fn pre_split_ds3(s: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cs.len();
+    let ch = |i: usize| cs[i].1;
+    // 1. digits in runs of at most three
+    let mut p1 = Vec::new();
+    split_by(0, n, &|i, b| {
+        let mut j = i;
+        while j < b && j < i + 3 && is_n(ch(j)) {
+            j += 1;
+        }
+        j
+    }, &mut p1);
+    // 2. CJK runs
+    let mut p2 = Vec::new();
+    for &(a, b) in &p1 {
+        split_by(a, b, &|i, b| {
+            let mut j = i;
+            while j < b && is_cjk(ch(j)) {
+                j += 1;
+            }
+            j
+        }, &mut p2);
+    }
+    // 3. the main expression
+    let lm = |c: char| (c.is_alphabetic() && !c.is_numeric()) || is_mark(c);
+    let main = |i: usize, b: usize| -> usize {
+        let c = ch(i);
+        // [ASCII punct][A-Za-z]+
+        if c.is_ascii_punctuation() && i + 1 < b && ch(i + 1).is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < b && ch(j).is_ascii_alphabetic() {
+                j += 1;
+            }
+            return j;
+        }
+        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        let letters = |st: usize| {
+            let mut j = st;
+            while j < b && lm(ch(j)) {
+                j += 1;
+            }
+            if j > st { j } else { 0 }
+        };
+        if !is_nl(c) && !is_l(c) && !is_ps(c) {
+            let e = letters(i + 1);
+            if e > 0 {
+                return e;
+            }
+        }
+        let e = letters(i);
+        if e > 0 {
+            return e;
+        }
+        //  ?[\p{P}\p{S}]+[\r\n]*
+        let st = if c == ' ' { i + 1 } else { i };
+        let mut j = st;
+        while j < b && is_ps(ch(j)) {
+            j += 1;
+        }
+        if j > st {
+            while j < b && is_nl(ch(j)) {
+                j += 1;
+            }
+            return j;
+        }
+        // whitespace alternatives
+        if is_s(c) {
+            let mut j = i;
+            while j < b && is_s(ch(j)) {
+                j += 1;
+            }
+            if let Some(last_nl) = (i..j).rev().find(|&k| is_nl(ch(k))) {
+                return last_nl + 1; // \s*[\r\n]+
+            }
+            if j == b || j == n {
+                return j; // \s+(?!\S) at the end of the piece
+            }
+            return if j - i >= 2 { j - 1 } else { j }; // \s+(?!\S) leaves the last space, else \s+
+        }
+        0
+    };
+    let mut p3 = Vec::new();
+    for &(a, b) in &p2 {
+        split_by(a, b, &main, &mut p3);
+    }
+    let byte = |i: usize| if i < n { cs[i].0 } else { s.len() };
+    p3.into_iter().map(|(a, b)| (byte(a), byte(b))).collect()
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
         let model = g.str("tokenizer.ggml.model").unwrap_or("");
@@ -209,6 +340,7 @@ impl Tokenizer {
         }
         let pre = match g.str("tokenizer.ggml.pre").unwrap_or("") {
             "qwen35" => Pre::Qwen35,
+            "deepseek-v3" | "joyai-llm" | "hunyuan-dense" => Pre::DeepSeek3,
             _ => Pre::Qwen2,
         };
         let tokens: Vec<String> = g.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).ok_or("no tokens")?
@@ -283,7 +415,8 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
-        for (a, b) in pre_split(text, self.pre) {
+        let pieces = if self.pre == Pre::DeepSeek3 { pre_split_ds3(text) } else { pre_split(text, self.pre) };
+        for (a, b) in pieces {
             self.bpe(&text[a..b], out);
         }
     }

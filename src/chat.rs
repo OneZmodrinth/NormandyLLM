@@ -3,17 +3,194 @@
 
 use crate::json::{obj, Json};
 
+/// which chat template / tool-call syntax the model speaks
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Family {
+    Qwen35,
+    /// DeepSeek-V4.1: <｜User｜>/<｜Assistant｜>, <think>, DSML tool calls
+    DeepSeek41,
+}
+
 pub struct ChatOpts {
     pub enable_thinking: bool,
-    pub reasoning_effort: String, // xhigh (default), medium, low
+    pub reasoning_effort: String, // xhigh (default), medium, low (DeepSeek: "max" adds the max-effort preamble)
     pub preserve_thinking: Option<bool>,
     pub add_generation_prompt: bool,
+    pub family: Family,
 }
 
 impl Default for ChatOpts {
     fn default() -> Self {
-        ChatOpts { enable_thinking: true, reasoning_effort: "xhigh".into(), preserve_thinking: None, add_generation_prompt: true }
+        ChatOpts { enable_thinking: true, reasoning_effort: "xhigh".into(), preserve_thinking: None, add_generation_prompt: true,
+                   family: Family::Qwen35 }
     }
+}
+
+impl Family {
+    /// the text that starts the tool-call section of an answer
+    pub fn tool_marker(self) -> &'static str {
+        match self {
+            Family::Qwen35 => "<tool_call>",
+            Family::DeepSeek41 => "<｜DSML｜tool_calls>",
+        }
+    }
+}
+
+const DSML: &str = "｜DSML｜";
+
+/// DeepSeek-V4.1 chat template (tokenizer.chat_template of the GGUF, re-implemented)
+fn render_ds41(messages: &[Json], tools: Option<&[Json]>, o: &ChatOpts) -> Result<(String, Vec<String>), String> {
+    let mut images = Vec::new();
+    let thinking = o.enable_thinking;
+    let drop_thinking = !o.preserve_thinking.unwrap_or(false);
+    let mut sys = String::new();
+    let mut first = true;
+    for m in messages {
+        if m.get("role").and_then(|r| r.str()) == Some("system") {
+            let c = content_text(m.get("content"), &mut images);
+            if !first {
+                sys.push_str("\n\n");
+            }
+            sys.push_str(&c);
+            first = false;
+        }
+    }
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+    if has_tools {
+        let mut schemas = String::new();
+        for t in tools.unwrap() {
+            if t.get("type").and_then(|x| x.str()) == Some("function") {
+                if let Some(f) = t.get("function") {
+                    schemas.push_str(&f.dump());
+                    schemas.push('\n');
+                }
+            }
+        }
+        let header = format!(concat!(
+            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{d}tool_calls>\" block like the following:\n\n",
+            "<{d}tool_calls>\n<{d}invoke name=\"$TOOL_NAME\">\n<{d}parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{d}parameter>\n...\n</{d}invoke>\n",
+            "<{d}invoke name=\"$TOOL_NAME2\">\n...\n</{d}invoke>\n</{d}tool_calls>\n\n",
+            "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n",
+            "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n",
+            "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n"), d = DSML);
+        let footer = "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+        sys = if sys.is_empty() { format!("{header}{schemas}{footer}") } else { format!("{sys}\n\n{header}{schemas}{footer}") };
+    }
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    if thinking && o.reasoning_effort == "max" && !messages.is_empty() {
+        out.push_str("Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n");
+    }
+    out.push_str(&sys);
+    let role = |m: &Json| m.get("role").and_then(|r| r.str()).unwrap_or("").to_string();
+    let last_user = messages.iter().rposition(|m| matches!(role(m).as_str(), "user" | "developer" | "tool"));
+    let has_tool_msgs = messages.iter().any(|m| role(m) == "tool");
+    let mut in_user = false;
+    for (i, m) in messages.iter().enumerate() {
+        match role(m).as_str() {
+            "user" | "developer" | "tool" => {
+                if in_user {
+                    out.push_str("\n\n");
+                } else {
+                    out.push_str("<｜User｜>");
+                    in_user = true;
+                }
+                let c = content_text(m.get("content"), &mut images);
+                if role(m) == "tool" {
+                    out.push_str(&format!("<tool_result>{c}</tool_result>"));
+                } else {
+                    out.push_str(&c);
+                }
+            }
+            "assistant" => {
+                in_user = false;
+                out.push_str("<｜Assistant｜>");
+                let after_last = last_user.map(|l| i > l).unwrap_or(true);
+                let keep = thinking && (!drop_thinking || has_tools || after_last || has_tool_msgs);
+                if keep {
+                    out.push_str("<think>");
+                    if let Some(r) = m.get("reasoning_content").and_then(|r| r.str()) {
+                        out.push_str(r);
+                    }
+                    out.push_str("</think>");
+                } else {
+                    out.push_str("</think>");
+                }
+                let c = content_text(m.get("content"), &mut images);
+                out.push_str(&c);
+                if let Some(Json::Arr(tcs)) = m.get("tool_calls") {
+                    if !tcs.is_empty() {
+                        out.push_str(&format!("\n\n<{DSML}tool_calls>\n"));
+                        for tc in tcs {
+                            let f = tc.get("function").unwrap_or(tc);
+                            let name = f.get("name").and_then(|n| n.str()).unwrap_or("");
+                            out.push_str(&format!("<{DSML}invoke name=\"{name}\">\n"));
+                            let args = match f.get("arguments") {
+                                Some(Json::Str(s)) => Json::parse(s).unwrap_or(Json::Obj(vec![])),
+                                Some(j) => j.clone(),
+                                None => Json::Obj(vec![]),
+                            };
+                            let mut any = false;
+                            if let Json::Obj(kv) = &args {
+                                for (k, v) in kv {
+                                    any = true;
+                                    match v {
+                                        Json::Str(sv) => out.push_str(&format!("<{DSML}parameter name=\"{k}\" string=\"true\">{sv}</{DSML}parameter>\n")),
+                                        _ => out.push_str(&format!("<{DSML}parameter name=\"{k}\" string=\"false\">{}</{DSML}parameter>\n", v.dump())),
+                                    }
+                                }
+                            }
+                            if !any {
+                                out.push('\n');
+                            }
+                            out.push_str(&format!("</{DSML}invoke>\n"));
+                        }
+                        out.push_str(&format!("</{DSML}tool_calls>"));
+                    }
+                }
+                out.push_str("<｜end▁of▁sentence｜>");
+            }
+            _ => {}
+        }
+    }
+    if o.add_generation_prompt {
+        out.push_str("<｜Assistant｜>");
+        out.push_str(if thinking { "<think>" } else { "</think>" });
+    }
+    Ok((out, images))
+}
+
+/// `<｜DSML｜invoke name="F">` + `<｜DSML｜parameter name="P" string="true|false">V</｜DSML｜parameter>`
+fn parse_dsml(text: &str) -> Vec<ToolCall> {
+    let mut out = vec![];
+    let inv = format!("<{DSML}invoke name=\"");
+    let inv_end = format!("</{DSML}invoke>");
+    let par = format!("<{DSML}parameter name=\"");
+    let par_end = format!("</{DSML}parameter>");
+    let mut rest = text;
+    while let Some(a) = rest.find(&inv) {
+        let after = &rest[a + inv.len()..];
+        let ne = after.find('"').unwrap_or(after.len());
+        let name = after[..ne].to_string();
+        let body_end = after.find(&inv_end).unwrap_or(after.len());
+        let mut body = &after[(ne + 1).min(body_end)..body_end];
+        let mut args: Vec<(String, Json)> = vec![];
+        while let Some(p) = body.find(&par) {
+            let pa = &body[p + par.len()..];
+            let pe = pa.find('"').unwrap_or(pa.len());
+            let pname = pa[..pe].to_string();
+            let tag_end = pa.find('>').unwrap_or(pa.len());
+            let is_str = !pa[..tag_end].contains("string=\"false\"");
+            let vs = (tag_end + 1).min(pa.len());
+            let ve = pa[vs..].find(&par_end).map(|x| vs + x).unwrap_or(pa.len());
+            let val = &pa[vs..ve];
+            let v = if is_str { Json::Str(val.to_string()) } else { Json::parse(val.trim()).unwrap_or_else(|_| Json::Str(val.to_string())) };
+            args.push((pname, v));
+            body = &pa[(ve + par_end.len()).min(pa.len())..];
+        }
+        out.push(ToolCall { name, arguments: Json::Obj(args).dump() });
+        rest = &after[(body_end + inv_end.len()).min(after.len())..];
+    }
+    out
 }
 
 /// number of images in a message content (vision)
@@ -46,6 +223,9 @@ fn trim(s: &str) -> &str {
 
 /// messages (OpenAI format) -> prompt text. Returns (prompt, image urls in order).
 pub fn render(messages: &[Json], tools: Option<&[Json]>, o: &ChatOpts) -> Result<(String, Vec<String>), String> {
+    if o.family == Family::DeepSeek41 {
+        return render_ds41(messages, tools, o);
+    }
     if messages.is_empty() {
         return Err("No messages provided.".into());
     }
@@ -246,6 +426,9 @@ fn param_type<'a>(tools: Option<&'a [Json]>, f: &str, p: &str) -> Option<&'a str
 /// `<tool_call>\n<function=NAME>\n<parameter=P>\nV\n</parameter>\n</function>\n</tool_call>` (also tolerates the
 /// JSON form {"name": .., "arguments": ..} inside <tool_call>)
 pub fn parse_tool_calls(text: &str, tools: Option<&[Json]>) -> Vec<ToolCall> {
+    if text.contains(DSML) {
+        return parse_dsml(text);
+    }
     let mut out = vec![];
     let mut rest = text;
     while let Some(a) = rest.find("<tool_call>") {
@@ -291,6 +474,7 @@ pub fn parse_tool_calls(text: &str, tools: Option<&[Json]>) -> Vec<ToolCall> {
 /// Incremental splitter of the generated text: reasoning (up to </think>) / content / tool-call section.
 /// Markers that may still be incomplete at the end of the text are held back.
 pub struct Splitter {
+    marker: &'static str,
     in_think: bool,
     in_tools: bool,
     buf: String,
@@ -306,7 +490,10 @@ pub enum Piece {
 
 impl Splitter {
     pub fn new(thinking: bool) -> Splitter {
-        Splitter { in_think: thinking, in_tools: false, buf: String::new(), reasoning: String::new(), content: String::new(), tool_text: String::new() }
+        Self::with_marker(thinking, "<tool_call>")
+    }
+    pub fn with_marker(thinking: bool, marker: &'static str) -> Splitter {
+        Splitter { marker, in_think: thinking, in_tools: false, buf: String::new(), reasoning: String::new(), content: String::new(), tool_text: String::new() }
     }
 
     /// longest suffix of `s` that is a proper prefix of `m`
@@ -346,7 +533,7 @@ impl Splitter {
                 self.buf = self.buf[self.buf.len() - keep..].to_string();
                 return;
             }
-            if let Some(p) = self.buf.find("<tool_call>") {
+            if let Some(p) = self.buf.find(self.marker) {
                 let c = self.buf[..p].trim_end().to_string();
                 if !c.is_empty() {
                     self.content.push_str(&c);
@@ -357,7 +544,7 @@ impl Splitter {
                 self.in_tools = true;
                 return;
             }
-            let keep = Self::partial(&self.buf, "<tool_call>");
+            let keep = Self::partial(&self.buf, self.marker);
             let mut emit = self.buf[..self.buf.len() - keep].to_string();
             if self.content.is_empty() {
                 // no leading whitespace at the start of the answer (after </think>)

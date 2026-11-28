@@ -20,6 +20,21 @@ fn main() {
     if a.len() >= 2 && a[1] == "serve" {
         return serve_cmd(&a[2..]);
     }
+    if a.len() >= 3 && a[1] == "disktest" {
+        // disktest FILE... : random 12.8 MB direct reads (the expert access pattern), all files at once
+        let block = std::env::var("BLOCK_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(12.8);
+        let threads = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let secs = std::env::var("SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+        let paths: Vec<&Path> = a[2..].iter().map(|s| Path::new(s.as_str())).collect();
+        let r = normandy::dio::bench(&paths, (block * 1e6) as usize, threads, secs);
+        let mut tot = 0.0;
+        for (p, gbs, direct) in &r {
+            println!("{gbs:6.2} GB/s  {}{p}", if *direct { "" } else { "(buffered) " });
+            tot += gbs;
+        }
+        println!("{tot:6.2} GB/s  total ({threads} readers per file, {block} MB blocks)");
+        return;
+    }
     if a.len() >= 2 && a[1] == "pcietest" {
         // host -> device copy speed through the pinned staging buffer
         let m = normandy::models::qwen35_gpu::pcie_test();

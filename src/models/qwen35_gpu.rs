@@ -430,7 +430,7 @@ impl GpuModel {
         }
         let up = |dev: &Device, x: Weight| -> Result<DW, String> {
             let dw = DW { buf: dev.upload(&crate::cuda::repack(x.ty, x.data))?, ty: x.ty, rows: x.rows, cols: x.cols };
-            g.map.release(x.data); // on the GPU now: free the page cache for what the CPU still reads
+            g.release(x.data); // on the GPU now: free the page cache for what the CPU still reads
             Ok(dw)
         };
         let upf = |dev: &Device, nm: &str| -> Result<Buf, String> { dev.upload_f32(&w(nm)?.to_f32()) };
