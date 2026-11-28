@@ -867,6 +867,60 @@ mod avx {
     }
 
     #[inline(always)]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        _mm_cvtss_f32(s)
+    }
+
+    /// several tokens: decoded weights stay in registers for 4 tokens at a time, accumulation as float vectors
+    /// (one horizontal sum per row instead of per block)
+    #[inline(always)]
+    pub unsafe fn dots_v(o: &DecI, xq: &[Q8], b: usize, acc: &mut [__m256]) {
+        let n = xq.len();
+        let mut t0 = 0;
+        while t0 + 4 <= n {
+            let x: [*const i8; 4] = [0, 1, 2, 3].map(|j| xq[t0 + j].qs.as_ptr().add(b * QK_K));
+            let mut a = [_mm256_setzero_si256(); 4];
+            for c in 0..8 {
+                let (qa, sg, sc) = (o.qa[c], o.sg[c], o.s16[c]);
+                for j in 0..4 {
+                    let xv = _mm256_loadu_si256(x[j].add(32 * c) as *const __m256i);
+                    a[j] = _mm256_add_epi32(a[j], _mm256_madd_epi16(_mm256_maddubs_epi16(qa, _mm256_sign_epi8(xv, sg)), sc));
+                }
+            }
+            for j in 0..4 {
+                let q = &xq[t0 + j];
+                let dx = *q.d.get_unchecked(b);
+                let mut v = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a[j]), _mm256_set1_ps(o.d * dx), acc[t0 + j]);
+                if o.has_min {
+                    let bs = _mm256_loadu_si256(q.bsum16.as_ptr().add(b * 16) as *const __m256i);
+                    v = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(o.mins, bs)), _mm256_set1_ps(o.dmin * dx), v);
+                }
+                acc[t0 + j] = v;
+            }
+            t0 += 4;
+        }
+        for t in t0..n {
+            let q = &xq[t];
+            let x = q.qs.as_ptr().add(b * QK_K);
+            let mut a = _mm256_setzero_si256();
+            for c in 0..8 {
+                let xv = _mm256_loadu_si256(x.add(32 * c) as *const __m256i);
+                a = _mm256_add_epi32(a, _mm256_madd_epi16(_mm256_maddubs_epi16(o.qa[c], _mm256_sign_epi8(xv, o.sg[c])), o.s16[c]));
+            }
+            let dx = *q.d.get_unchecked(b);
+            let mut v = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a), _mm256_set1_ps(o.d * dx), acc[t]);
+            if o.has_min {
+                let bs = _mm256_loadu_si256(q.bsum16.as_ptr().add(b * 16) as *const __m256i);
+                v = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(o.mins, bs)), _mm256_set1_ps(o.dmin * dx), v);
+            }
+            acc[t] = v;
+        }
+    }
+
+    #[inline(always)]
     pub unsafe fn dots(o: &DecI, xq: &[Q8], b: usize, acc: &mut [f32]) {
         for (i, q) in xq.iter().enumerate() {
             let x = q.qs.as_ptr().add(b * QK_K);
@@ -909,11 +963,23 @@ mod avx {
                            d: 0.0, mins: _mm256_setzero_si256(), dmin: 0.0, has_min: false };
         let mut tmp = Dec::new();
         let mut acc = vec![0f32; n];
+        let mut vacc = vec![_mm256_setzero_ps(); n];
         let mode = kb_mode();
         macro_rules! go {
             ($dec:expr) => {
                 for r in r0..r1 {
                     let row = w.data.as_ptr().add(r * rb);
+                    if n >= 4 {
+                        vacc.iter_mut().for_each(|a| *a = _mm256_setzero_ps());
+                        for b in 0..nb {
+                            $dec(std::slice::from_raw_parts(row.add(b * bb), bb), &mut o);
+                            dots_v(&o, xq, b, &mut vacc);
+                        }
+                        for i in 0..n {
+                            *y.add(i * w.rows + r) = hsum_ps(vacc[i]);
+                        }
+                        continue;
+                    }
                     acc.iter_mut().for_each(|a| *a = 0.0);
                     for b in 0..nb {
                         if mode != 2 || b == 0 {
@@ -994,6 +1060,8 @@ pub fn moe_experts(ge: &Weight, ue: &Weight, de: &Weight, h: &[f32], n: usize, d
     }
     #[cfg(target_arch = "x86_64")]
     {
+        let tr = std::env::var("NORMANDY_TRACE").is_ok();
+        let t0 = std::time::Instant::now();
         let hq: Vec<Q8> = (0..n).map(|t| quantize_q8(&h[t * d..(t + 1) * d])).collect();
         let xq: Vec<Vec<Q8>> = active.iter().map(|&e| toks[e].iter().map(|&(t, _)| hq[t].clone()).collect()).collect();
         let gv: Vec<Weight> = active.iter().map(|&e| view(ge, e, fe)).collect();
@@ -1013,14 +1081,21 @@ pub fn moe_experts(ge: &Weight, ue: &Weight, de: &Weight, h: &[f32], n: usize, d
             let (w, y) = if which == 0 { (&gv[ai], gp[ai].0) } else { (&uv[ai], up[ai].0) };
             unsafe { avx::rows(w, &xq[ai], c * CH, ((c + 1) * CH).min(fe), y) };
         });
+        let t1 = std::time::Instant::now();
         // silu(gate) * up, quantized per token row
-        let aq: Vec<Vec<Q8>> = (0..active.len()).map(|ai| {
-            let m = xq[ai].len();
-            (0..m).map(|i| {
-                let a: Vec<f32> = (0..fe).map(|c| { let x = g[ai][i * fe + c]; x / (1.0 + (-x).exp()) * u[ai][i * fe + c] }).collect();
-                quantize_q8(&a)
-            }).collect()
-        }).collect();
+        let aq: Vec<Vec<Q8>> = {
+            let slots: Vec<std::sync::Mutex<Vec<Q8>>> = (0..active.len()).map(|_| std::sync::Mutex::new(vec![])).collect();
+            pool.run(active.len(), &|ai| {
+                let m = xq[ai].len();
+                let v: Vec<Q8> = (0..m).map(|i| {
+                    let a: Vec<f32> = (0..fe).map(|c| { let x = g[ai][i * fe + c]; x / (1.0 + (-x).exp()) * u[ai][i * fe + c] }).collect();
+                    quantize_q8(&a)
+                }).collect();
+                *slots[ai].lock().unwrap() = v;
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+        };
+        let t2 = std::time::Instant::now();
         // down
         let mut y: Vec<Vec<f32>> = active.iter().map(|&e| vec![0f32; toks[e].len() * d]).collect();
         let yp: Vec<SendPtr> = y.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
@@ -1029,12 +1104,27 @@ pub fn moe_experts(ge: &Weight, ue: &Weight, de: &Weight, h: &[f32], n: usize, d
             let (ai, c) = (it / perd, it % perd);
             unsafe { avx::rows(&dvw[ai], &aq[ai], c * CH, ((c + 1) * CH).min(d), yp[ai].0) };
         });
+        let t3 = std::time::Instant::now();
+        // combine: token t's experts (in column slices, so the threads write disjoint ranges)
+        let mut slot_of: Vec<Vec<(usize, usize, f32)>> = vec![vec![]; n]; // per token: (active index, row, weight)
         for (ai, &e) in active.iter().enumerate() {
             for (i, &(t, w)) in toks[e].iter().enumerate() {
+                slot_of[t].push((ai, i, w));
+            }
+        }
+        let op = SendPtr(out.as_mut_ptr());
+        pool.run(n, &|t| {
+            let op = op;
+            let o = unsafe { std::slice::from_raw_parts_mut(op.0.add(t * d), d) };
+            for &(ai, i, w) in &slot_of[t] {
+                let yr = &y[ai][i * d..(i + 1) * d];
                 for c in 0..d {
-                    out[t * d + c] += w * y[ai][i * d + c];
+                    o[c] += w * yr[c];
                 }
             }
+        });
+        if tr && n > 1 {
+            eprintln!("[trace] moe_experts n={n}: gate/up {:.1?}, act {:.1?}, down {:.1?}, combine {:.1?}", t1 - t0, t2 - t1, t3 - t2, t3.elapsed());
         }
     }
     out

@@ -209,6 +209,22 @@ impl Device {
         self.d2h(src, out)
     }
 
+    /// page-lock a host range (e.g. part of the mmapped model file) for direct DMA; returns false if not possible
+    pub fn register_host(&self, data: &[u8]) -> bool {
+        self.bind();
+        let page = 4096usize;
+        let start = data.as_ptr() as usize & !(page - 1);
+        let end = (data.as_ptr() as usize + data.len() + page - 1) & !(page - 1);
+        // PORTABLE | READ_ONLY
+        unsafe { (drv().cuMemHostRegister_v2)(start as *mut c_void, end - start, 1 | 8) == 0 }
+    }
+
+    /// host -> device directly (the source must be page-locked, see register_host), asynchronous on our stream
+    pub fn h2d_async_locked(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
+        self.bind();
+        chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(dst, data.as_ptr() as *const c_void, data.len(), self.stream) }, "write")
+    }
+
     /// host bytes -> device (synchronous)
     pub fn write_raw(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
         self.h2d(dst, data)

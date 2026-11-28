@@ -20,6 +20,12 @@ fn main() {
     if a.len() >= 2 && a[1] == "serve" {
         return serve_cmd(&a[2..]);
     }
+    if a.len() >= 2 && a[1] == "pcietest" {
+        // host -> device copy speed through the pinned staging buffer
+        let m = normandy::models::qwen35_gpu::pcie_test();
+        println!("{m}");
+        return;
+    }
     if a.len() >= 4 && a[1] == "imgtest" {
         // imgtest in out.rgb [w h]: decode (+ resize) to raw RGB, prints "w h"
         let bytes = std::fs::read(&a[2]).unwrap();
@@ -659,7 +665,7 @@ fn moebench(g: &'static Gguf) {
     let (ge, ue, de) = (w("blk.30.ffn_gate_exps.weight"), w("blk.30.ffn_up_exps.weight"), w("blk.30.ffn_down_exps.weight"));
     let (d, fe, k) = (ge.cols, de.cols, 8);
     let ne = ge.rows / fe;
-    for n in [1usize, 8, 64] {
+    for n in [1usize, 8, 64, 256, 1024] {
         let h: Vec<f32> = (0..n * d).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
         let mut rng = 12345u64;
         let ids: Vec<usize> = (0..n * k).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng % ne as u64) as usize }).collect();

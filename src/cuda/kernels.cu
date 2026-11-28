@@ -1845,6 +1845,40 @@ extern "C" __global__ void keepalive(volatile unsigned int* flag, unsigned int i
     }
 }
 
+// FP32 GEMM for small f32 weights and many rows (MoE router): Y[n][out] = X[n][in] * W[out][in]^T.
+// Block = 64 rows x 64 outputs, 256 threads with 4 x 4 results each, k-tiles of 16 in shared memory.
+extern "C" __global__ void __launch_bounds__(256) gemm_f32(const float* W, int out, int in, const float* X, float* Y, int n) {
+    __shared__ float xs[16][65];
+    __shared__ float ws[16][65];
+    int r0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
+    int tid = threadIdx.x, tr = (tid >> 4) * 4, tc = (tid & 15) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < in; k0 += 16) {
+        for (int i = tid; i < 64 * 16; i += 256) {
+            int r = i >> 4, k = i & 15;
+            xs[k][r] = (r0 + r < n && k0 + k < in) ? X[(size_t)(r0 + r) * in + k0 + k] : 0.f;
+            ws[k][r] = (o0 + r < out && k0 + k < in) ? W[(size_t)(o0 + r) * in + k0 + k] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { a[i] = xs[k][tr + i]; b[i] = ws[k][tc + i]; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (r0 + tr + i < n && o0 + tc + j < out) Y[(size_t)(r0 + tr + i) * out + o0 + tc + j] = acc[i][j];
+}
+
 // ===================================================================================== mixture of experts
 // router: softmax over E logits, top-k, selected weights renormalized (Qwen3 MoE). One block (E <= 1024 threads) per token.
 extern "C" __global__ void moe_route(const float* logits, int E, int k, int* ids, float* wts) {

@@ -134,6 +134,8 @@ pub struct GpuModel {
     /// snapshot slots per recurrent layer = max MTP drafts per step
     pub max_draft: usize,
     snap_n: usize,
+    /// tokens per forward chunk (scratch buffers are sized for it)
+    chunk: usize,
     /// vision encoder (mmproj) on device 0
     pub vision: Option<crate::models::vision::Vision>,
     /// MTP drafts only over LM-head rows [0, k) and [s, n_vocab) (frequent tokens + the special tokens)
@@ -280,7 +282,9 @@ impl GpuModel {
         // repacked weights are a few % larger than in the file (pad bytes per block)
         let wb = |b: usize| b + b / 25;
         let mut budget: Vec<isize> = devs.iter().map(|d| d.mem_info().0 as isize - (500 << 20) - scratch_bytes as isize).collect();
-        budget[0] -= (wb(out_bytes) + MAX_LOGITS * cfg.n_vocab * 4 + 4 * CHUNK * cfg.n_embd * 4) as isize; // LM head, logits, MTP buffers
+        // prompt chunk: larger for MoE (CPU experts then see more tokens per expert)
+        let chunk: usize = std::env::var("NORMANDY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).clamp(64, 4096);
+        budget[0] -= (wb(out_bytes) + MAX_LOGITS * cfg.n_vocab * 4 + 4 * chunk * cfg.n_embd * 4) as isize; // LM head, logits, MTP buffers
         let vis_tokens: usize = std::env::var("NORMANDY_IMAGE_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
         if let Some(mm) = mmproj {
             budget[0] -= crate::models::vision::vram_bytes(mm, vis_tokens) as isize;
@@ -361,13 +365,11 @@ impl GpuModel {
                     used[dd] += (need[il] + kv_l(il)) as isize;
                 }
             }
-            let ng = exp_gpu.iter().filter(|&&x| x).count();
-            eprintln!("[normandy] experts: {ng} of {} layers on the GPUs, {} in host memory", cfg.n_layer, cfg.n_layer - ng);
         }
         // context: as requested if it fits next to the weights on every device, else the largest that does
         let mut max_ctx = max_ctx;
         // (tokens that fit, bottleneck device) for a layer assignment
-        let fit_of = |assign: &[usize]| -> (usize, usize) {
+        let fit_of = |assign: &[usize], need: &[usize]| -> (usize, usize) {
             let mut best = (usize::MAX, 0);
             for dv in 0..devs.len() {
                 let load: isize = (0..cfg.n_layer).filter(|&il| assign[il] == dv).map(|il| need[il] as isize).sum();
@@ -382,7 +384,19 @@ impl GpuModel {
             }
             best
         };
-        let (mut fit, mut bott) = fit_of(&assign);
+        let (mut fit, mut bott) = fit_of(&assign, &need);
+        if moe {
+            // keep a context of at least NORMANDY_MOE_MIN_CTX: experts of the bottleneck GPU go to the CPU if needed
+            let min_ctx = std::env::var("NORMANDY_MOE_MIN_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(65536usize).min(max_ctx);
+            while fit < min_ctx {
+                let Some(il) = (0..cfg.n_layer).rev().find(|&il| exp_gpu[il] && assign[il] == bott) else { break };
+                exp_gpu[il] = false;
+                need[il] -= wb(exp_bytes[il]);
+                (fit, bott) = fit_of(&assign, &need);
+            }
+            let ng = exp_gpu.iter().filter(|&&x| x).count();
+            eprintln!("[normandy] experts: {ng} of {} layers on the GPUs, {} in host memory", cfg.n_layer, cfg.n_layer - ng);
+        }
         // the requested context does not fit next to the bandwidth-balanced split: shift layers away from the
         // bottleneck device (a little slower decode, but the full context) as long as that helps
         while fit < max_ctx && forced.is_none() && !moe {
@@ -398,7 +412,7 @@ impl GpuModel {
             if !moved {
                 break;
             }
-            let (f2, b2) = fit_of(&a2);
+            let (f2, b2) = fit_of(&a2, &need);
             if f2 <= fit {
                 break;
             }
@@ -415,7 +429,9 @@ impl GpuModel {
             max_ctx = f;
         }
         let up = |dev: &Device, x: Weight| -> Result<DW, String> {
-            Ok(DW { buf: dev.upload(&crate::cuda::repack(x.ty, x.data))?, ty: x.ty, rows: x.rows, cols: x.cols })
+            let dw = DW { buf: dev.upload(&crate::cuda::repack(x.ty, x.data))?, ty: x.ty, rows: x.rows, cols: x.cols };
+            g.map.release(x.data); // on the GPU now: free the page cache for what the CPU still reads
+            Ok(dw)
         };
         let upf = |dev: &Device, nm: &str| -> Result<Buf, String> { dev.upload_f32(&w(nm)?.to_f32()) };
         let load_layer = |il: usize, dv: usize, recurrent: bool| -> Result<Layer, String> {
@@ -453,7 +469,12 @@ impl GpuModel {
                     sh_up: up(dev, w(&p("ffn_up_shexp.weight"))?)?,
                     sh_down: up(dev, w(&p("ffn_down_shexp.weight"))?)?,
                     gpu: if on_gpu { Some((up(dev, ge)?, up(dev, ue)?, up(dev, de)?)) } else { None },
-                    cpu: if on_gpu { None } else { Some((ge, ue, de)) },
+                    cpu: if on_gpu { None } else {
+                        for x in [&ge, &ue, &de] {
+                            crate::gguf::prefetch(x.data);
+                        }
+                        Some((ge, ue, de))
+                    },
                 }
             } else {
                 Ffn::Dense { gate: up(dev, w(&p("ffn_gate.weight"))?)?, up: up(dev, w(&p("ffn_up.weight"))?)?, down: up(dev, w(&p("ffn_down.weight"))?)? }
@@ -483,7 +504,7 @@ impl GpuModel {
         } else {
             None
         };
-        let c = CHUNK;
+        let c = chunk;
         let ff = cfg.n_ff.max(cfg.n_ff_shexp);
         let maxcols = ff.max(cfg.conv_ch()).max(2 * cfg.n_embd);
         let scratch = devs.iter().map(|d| -> Result<Scratch, String> {
@@ -538,7 +559,7 @@ impl GpuModel {
             }
             None => None,
         };
-        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, rope_delta: 0, use_pos3: false, vision, draft_vocab: None,
+        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, chunk, rope_delta: 0, use_pos3: false, vision, draft_vocab: None,
                       taps: None, pending: false, spec: true })
     }
 
@@ -627,6 +648,7 @@ impl GpuModel {
         match w.ty {
             GType::BF16 if n >= 8 && w.rows <= 64 && w.cols % 256 == 0 && std::env::var("NORMANDY_OLD_BF16").is_err() => d.launch("mv_bf16_t2", (n as u32).div_ceil(4), 256, 0, &fargs),
             GType::BF16 if n > 1 => d.launch("mv_bf16_b", ((w.rows * n) as u32).div_ceil(8), 256, 0, &fargs),
+            GType::F32 if n >= 16 => d.launch2("gemm_f32", ((w.rows as u32).div_ceil(64), (n as u32).div_ceil(64)), 256, 0, &fargs),
             GType::BF16 | GType::F32 => d.launch(name, (w.rows as u32).div_ceil(4), 128, 0, &fargs),
             _ if n <= 4 && std::env::var("NORMANDY_OLD_MMVQ").is_err() => {
                 // 2 rows per warp, activations of each sub-block in registers (see mmvq_r)
@@ -661,8 +683,9 @@ impl GpuModel {
             return Err(format!("context full ({} tokens)", self.max_ctx));
         }
         let mut last = vec![];
-        let nc = toks.len().div_ceil(CHUNK);
-        for (ci, chunk) in toks.chunks(CHUNK).enumerate() {
+        let cs = self.chunk;
+        let nc = toks.len().div_ceil(cs);
+        for (ci, chunk) in toks.chunks(cs).enumerate() {
             let k = if ci + 1 == nc { n_logits.min(chunk.len()) } else { 0 };
             last = self.forward_chunk(st, chunk, k, snap && ci == 0)?;
         }
@@ -686,8 +709,9 @@ impl GpuModel {
             return Err(format!("context full ({} tokens)", self.max_ctx));
         }
         let mut last = vec![];
-        for c0 in (0..n).step_by(CHUNK) {
-            let c1 = (c0 + CHUNK).min(n);
+        let cs = self.chunk;
+        for c0 in (0..n).step_by(cs) {
+            let c1 = (c0 + cs).min(n);
             let k = if c1 == n { n_logits.min(c1 - c0) } else { 0 };
             last = self.forward_rows(st, rows[c0 * d..c1 * d].to_vec(), pos3.map(|p| &p[c0 * 3..c1 * 3]), k, false)?;
         }
@@ -1018,8 +1042,9 @@ impl GpuModel {
             return Ok(());
         }
         self.rope_delta = st.rope_delta;
-        for c0 in (0..np).step_by(CHUNK) {
-            let k = (np - c0).min(CHUNK);
+        let cs = self.chunk;
+        for c0 in (0..np).step_by(cs) {
+            let k = (np - c0).min(cs);
             self.mtp_input_rows(&e[(e0 + c0) * d..(e0 + c0 + k) * d], mh + c0 as u64 * rowb)?;
             let m: *const Mtp = self.mtp.as_ref().unwrap();
             let m = unsafe { &*m };
@@ -1280,4 +1305,34 @@ impl GpuModel {
         Ok(true)
     }
 
+}
+
+/// host -> device copy throughput per GPU (pinned staging path), GB/s
+pub fn pcie_test() -> String {
+    let n = crate::cuda::device_count();
+    let data = vec![1u8; 512 << 20];
+    let mut out = String::new();
+    for i in 0..n as i32 {
+        let d = Device::open(i).unwrap();
+        let b = d.alloc(data.len()).unwrap();
+        d.write_raw(b.ptr, &data).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            d.write_raw(b.ptr, &data).unwrap();
+        }
+        out += &format!("{}: {:.1} GB/s  ", d.name, 3.0 * data.len() as f64 / t.elapsed().as_secs_f64() / 1e9);
+        // page-locked source (registered), direct DMA
+        let leak: &'static [u8] = Box::leak(vec![2u8; 512 << 20].into_boxed_slice());
+        if d.register_host(leak) {
+            let t = std::time::Instant::now();
+            for _ in 0..3 {
+                d.h2d_async_locked(b.ptr, leak).unwrap();
+            }
+            d.sync().unwrap();
+            out += &format!("(registered: {:.1} GB/s)  ", 3.0 * leak.len() as f64 / t.elapsed().as_secs_f64() / 1e9);
+        } else {
+            out += "(register failed)  ";
+        }
+    }
+    out
 }

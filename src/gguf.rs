@@ -96,15 +96,27 @@ extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 const PROT_READ: i32 = 1;
 const MAP_SHARED: i32 = 1;
 const MADV_WILLNEED: i32 = 3;
 
+/// ask the kernel to read a range of the mapped file in the background (e.g. weights the CPU will use)
+pub fn prefetch(data: &[u8]) {
+    let page = 4096usize;
+    let start = data.as_ptr() as usize & !(page - 1);
+    let end = data.as_ptr() as usize + data.len();
+    unsafe {
+        madvise(start as *mut u8, end - start, MADV_WILLNEED);
+    }
+}
+
 /// Read-only memory mapping of a whole file.
 pub struct Mmap {
     ptr: *mut u8,
     len: usize,
+    file: File,
 }
 unsafe impl Send for Mmap {}
 unsafe impl Sync for Mmap {}
@@ -117,11 +129,31 @@ impl Mmap {
         if ptr as isize == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Mmap { ptr, len })
+        Ok(Mmap { ptr, len, file: f })
     }
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
+    /// drop a range from our mapping and from the page cache (data already copied elsewhere, e.g. to the GPU):
+    /// keeps the RAM for the parts that are still read from the mapping
+    pub fn release(&self, data: &[u8]) {
+        let page = 4096usize;
+        let base = self.ptr as usize;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        if a < base || b > base + self.len {
+            return;
+        }
+        let start = (a + page - 1) & !(page - 1); // whole pages inside the range only
+        let end = b & !(page - 1);
+        if end <= start {
+            return;
+        }
+        unsafe {
+            madvise(start as *mut u8, end - start, 4); // MADV_DONTNEED
+            posix_fadvise(self.file.as_raw_fd(), (start - base) as i64, (end - start) as i64, 4); // POSIX_FADV_DONTNEED
+        }
+    }
+
     pub fn will_need(&self) {
         unsafe {
             madvise(self.ptr, self.len, MADV_WILLNEED);
