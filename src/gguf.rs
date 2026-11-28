@@ -179,6 +179,8 @@ pub struct Gguf {
     pub data_offset: usize,
     /// the other files of a split model (`-00002-of-00010.gguf` ...): mapping, data offset, path
     pub shards: Vec<(Mmap, usize, std::path::PathBuf)>,
+    /// the file that was opened
+    pub path: std::path::PathBuf,
 }
 
 /// One GGUF file: header parsed, data mapped.
@@ -329,22 +331,29 @@ impl Gguf {
                 tensors.extend(part.tensors);
                 shards.push((part.map, part.data_offset, p));
             }
-            if !missing.is_empty() {
+            // tools that only need the metadata (tokenizer tests) may open an incomplete split model
+            let header_only = std::env::var("NORMANDY_HEADER_ONLY").is_ok();
+            if !missing.is_empty() && !header_only {
                 return Err(format!("split model: missing {} (searched {})", missing.join(", "),
                     dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
             }
             let want = first.kv.get("split.tensors.count").and_then(|v| v.as_u64()).unwrap_or(tensors.len() as u64);
-            if want as usize != tensors.len() {
+            if want as usize != tensors.len() && !header_only {
                 return Err(format!("split model: {} tensors found, metadata says {want}", tensors.len()));
             }
         }
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(Gguf { map: first.map, kv: first.kv, tensors, by_name, data_offset: first.data_offset, shards })
+        Ok(Gguf { map: first.map, kv: first.kv, tensors, by_name, data_offset: first.data_offset, shards, path: path.to_path_buf() })
     }
 
     /// mapping and data offset of a shard
     fn part(&self, shard: u16) -> (&Mmap, usize) {
         if shard == 0 { (&self.map, self.data_offset) } else { let s = &self.shards[shard as usize - 1]; (&s.0, s.1) }
+    }
+
+    /// file path of shard i (0 = the opened file)
+    pub fn shard_path_of(&self, i: u16) -> &Path {
+        if i == 0 { &self.path } else { &self.shards[i as usize - 1].2 }
     }
 
     /// file path of a tensor's shard (None = the opened file)

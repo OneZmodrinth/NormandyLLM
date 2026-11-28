@@ -262,7 +262,15 @@ impl GpuModel {
         if n == 0 {
             return Err("no CUDA device".into());
         }
-        let devs: Vec<Device> = (0..n as i32).map(Device::open).collect::<Result<_, _>>()?;
+        // NORMANDY_DEVICES=0,1 (nvidia-smi numbering): only these GPUs
+        let ids: Vec<i32> = match std::env::var("NORMANDY_DEVICES") {
+            Ok(v) if !v.trim().is_empty() => v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&i: &i32| (i as usize) < n).collect(),
+            _ => (0..n as i32).collect(),
+        };
+        if ids.is_empty() {
+            return Err(format!("NORMANDY_DEVICES selects no existing GPU ({n} found)"));
+        }
+        let devs: Vec<Device> = ids.iter().map(|&i| Device::open(i)).collect::<Result<_, _>>()?;
         let w = |nm: &str| g.tensor(nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
         let is_exp = |n: &str| n.ends_with("_exps.weight");
         let blk_bytes = |il: usize| -> usize { g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && !is_exp(&t.name)).map(|t| t.nbytes()).sum() };

@@ -20,6 +20,73 @@ fn main() {
     if a.len() >= 2 && a[1] == "serve" {
         return serve_cmd(&a[2..]);
     }
+    if a.len() >= 4 && a[1] == "tokenize" {
+        // tokenize MODEL FILE: token ids of the file's text (no BOS), one Python-style list
+        std::env::set_var("NORMANDY_HEADER_ONLY", "1");
+        let g = Gguf::open(Path::new(&a[2])).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let tk = normandy::tokenizer::Tokenizer::from_gguf(&g).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let text = std::fs::read_to_string(&a[3]).unwrap();
+        let ids = tk.encode(&text, true);
+        println!("[{}]", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+        return;
+    }
+    if a.len() >= 3 && a[1] == "expertbench" {
+        // expertbench MODEL [layers] : expert store over the first `layers` MoE layers - correctness + speed
+        std::env::set_var("NORMANDY_HEADER_ONLY", "1");
+        let g: &'static Gguf = Box::leak(Box::new(Gguf::open(Path::new(&a[2])).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) })));
+        let nl: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(2);
+        let ram_gb: f64 = std::env::var("NORMANDY_EXPERT_RAM_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+        let tensors = |il: usize| -> Option<[&'static normandy::gguf::TensorInfo; 3]> {
+            let t = |n: &str| g.tensor(&format!("blk.{il}.ffn_{n}_exps.weight"));
+            Some([t("gate")?, t("up")?, t("down")?])
+        };
+        let st = normandy::experts::ExpertStore::open(g, nl, tensors, (ram_gb * 1e9) as usize).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let n_exp = tensors(0).map(|t| t[0].dims[2] as usize).unwrap_or(0);
+        println!("{} layers x {n_exp} experts, {} RAM slots of {:.1} MB, disks: {:?}", nl, st.n_slots(), st.slot_bytes() as f64 / 1e6, st.disks);
+        // 1. correctness: bytes from the store == bytes in the file (mapping)
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+        for _ in 0..12 {
+            let k = normandy::experts::Key { layer: rnd(nl) as u16, expert: rnd(n_exp) as u16 };
+            let got = st.get(&[k]);
+            let ts = tensors(k.layer as usize).unwrap();
+            for p in 0..3 {
+                let per = ts[p].nbytes() / n_exp;
+                let want = &g.data(ts[p])[k.expert as usize * per..(k.expert as usize + 1) * per];
+                assert!(got[0].1[p] == want, "mismatch layer {} expert {} part {p}", k.layer, k.expert);
+            }
+            st.release(&[got[0].0]);
+        }
+        println!("correctness: 12 random experts x 3 parts identical to the file");
+        // 2. speed: tokens route 6 experts per layer; 60% of picks repeat one of the last tokens' experts (locality)
+        let toks: usize = std::env::var("TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let mut recent: Vec<Vec<usize>> = vec![Vec::new(); nl];
+        let t0 = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for _ in 0..toks {
+            let picks: Vec<Vec<normandy::experts::Key>> = (0..nl).map(|il| {
+                let mut v: Vec<usize> = Vec::new();
+                while v.len() < 6 {
+                    let e = if !recent[il].is_empty() && rnd(100) < 60 { recent[il][rnd(recent[il].len())] } else { rnd(n_exp) };
+                    if !v.contains(&e) { v.push(e); }
+                }
+                recent[il] = v.iter().cloned().chain(recent[il].iter().cloned()).take(24).collect();
+                v.iter().map(|&e| normandy::experts::Key { layer: il as u16, expert: e as u16 }).collect()
+            }).collect();
+            for il in 0..nl {
+                if il + 1 < nl { st.prefetch(&picks[il + 1]); }
+                let got = st.get(&picks[il]);
+                bytes += picks[il].iter().map(|&k| st.expert_bytes(k)).sum::<usize>();
+                let s: Vec<usize> = got.iter().map(|x| x.0).collect();
+                st.release(&s);
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!("speed: {toks} tokens x {nl} layers in {dt:.2} s = {:.1} tokens/s for these layers, {:.2} GB/s of expert data delivered",
+                 toks as f64 / dt, bytes as f64 / dt / 1e9);
+        println!("{}", st.report());
+        return;
+    }
     if a.len() >= 3 && a[1] == "disktest" {
         // disktest FILE... : random 12.8 MB direct reads (the expert access pattern), all files at once
         let block = std::env::var("BLOCK_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(12.8);
@@ -617,6 +684,8 @@ fn serve_cmd(args: &[String]) {
             "--mmproj" => { mmproj = v; i += 1; }
             "--no-mmproj" => mmproj.clear(),
             "--cpu" => cpu = true,
+            "--devices" => { std::env::set_var("NORMANDY_DEVICES", &v); i += 1; }
+            "--experts-ram" => std::env::set_var("NORMANDY_MOE_CPU", "100000"),
             "--no-spec" => spec = false,
             other => eprintln!("[normandy] ignoring argument {other}"),
         }
