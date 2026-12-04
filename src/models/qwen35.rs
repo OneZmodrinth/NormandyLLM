@@ -416,7 +416,7 @@ impl Model {
 /// One gated delta-rule step for one head, two passes over the state S (k_dim x v_dim, row-major):
 ///   kv = decay * S^T k;  delta = beta (v - kv);  S = decay S + k delta^T;  o = S^T q * scale
 #[inline]
-fn delta_step(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], decay: f32, beta: f32, scale: f32, kv: &mut [f32], o: &mut [f32]) {
+pub(crate) fn delta_step(s: &mut [f32], q: &[f32], k: &[f32], v: &[f32], decay: f32, beta: f32, scale: f32, kv: &mut [f32], o: &mut [f32]) {
     let vd = v.len();
     if vd == 128 {
         return delta_step_n::<128>(s, q, k, v, decay, beta, scale, kv, o);

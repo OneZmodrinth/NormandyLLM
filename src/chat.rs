@@ -9,6 +9,9 @@ pub enum Family {
     Qwen35,
     /// DeepSeek-V4.1: <｜User｜>/<｜Assistant｜>, <think>, DSML tool calls
     DeepSeek41,
+    /// Qwen4: "Reasoning effort is set to xhigh|high|low|off." system line, <think>..</think>, XML tool calls,
+    /// tool results as their own `tool` role
+    Qwen4,
 }
 
 pub struct ChatOpts {
@@ -30,7 +33,7 @@ impl Family {
     /// the text that starts the tool-call section of an answer
     pub fn tool_marker(self) -> &'static str {
         match self {
-            Family::Qwen35 => "<tool_call>",
+            Family::Qwen35 | Family::Qwen4 => "<tool_call>",
             Family::DeepSeek41 => "<｜DSML｜tool_calls>",
         }
     }
@@ -221,10 +224,121 @@ fn trim(s: &str) -> &str {
     s.trim()
 }
 
+/// Qwen4 effort from the request: thinking off -> "off"; OpenAI names map onto Qwen4's four levels
+pub fn qwen4_effort(o: &ChatOpts) -> Result<&'static str, String> {
+    if !o.enable_thinking {
+        return Ok("off");
+    }
+    Ok(match o.reasoning_effort.as_str() {
+        "xhigh" | "max" => "xhigh",
+        "" | "high" | "medium" => "high",
+        "low" | "minimal" => "low",
+        "off" | "none" => "off",
+        e => return Err(format!("Unexpected reasoning effort {e}. Supported efforts are xhigh, high, low and off.")),
+    })
+}
+
+/// Qwen4's chat template (tokenizer.chat_template of the GGUF) re-implemented
+fn render_qwen4(messages: &[Json], tools: Option<&[Json]>, o: &ChatOpts) -> Result<(String, Vec<String>), String> {
+    if messages.is_empty() {
+        return Err("No messages provided.".into());
+    }
+    let effort = qwen4_effort(o)?;
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            let spec = if t.get("type").and_then(|x| x.str()) == Some("function") && t.get("function").is_some() {
+                t.clone()
+            } else if let Some(f) = t.get("function") {
+                obj(vec![("type", Json::Str("function".into())), ("function", f.clone())])
+            } else {
+                obj(vec![("type", Json::Str("function".into())), ("function", t.clone())])
+            };
+            out.push_str(&spec.dump_spaced());
+            out.push('\n');
+        }
+        out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    out.push_str("<|im_end|>\n");
+    let role = |m: &Json| m.get("role").and_then(|r| r.str()).unwrap_or("").to_string();
+    let preserve = o.preserve_thinking.unwrap_or(true);
+    let last_user = messages.iter().rposition(|m| role(m) == "user");
+    let mut images = vec![];
+    for (i, m) in messages.iter().enumerate() {
+        let r = role(m);
+        let r = if r == "developer" { "system".to_string() } else { r };
+        match r.as_str() {
+            "system" | "user" => {
+                let c = content_text(m.get("content"), &mut images);
+                out.push_str(&format!("<|im_start|>{r}\n{c}<|im_end|>\n"));
+            }
+            "assistant" => {
+                let reasoning = if !preserve && last_user.map(|u| i < u).unwrap_or(false) {
+                    String::new()
+                } else {
+                    m.get("reasoning_content").or_else(|| m.get("reasoning")).map(|x| {
+                        let mut im = vec![];
+                        content_text(Some(x), &mut im)
+                    }).unwrap_or_default().trim().to_string()
+                };
+                let c = content_text(m.get("content"), &mut images).trim().to_string();
+                out.push_str("<|im_start|>assistant\n<think>");
+                if effort == "off" && reasoning.is_empty() {
+                    out.push_str("</think>");
+                } else {
+                    out.push_str(&reasoning);
+                    out.push_str("</think>");
+                }
+                out.push_str(&c);
+                if let Some(calls) = m.get("tool_calls").and_then(|t| t.arr()) {
+                    for tc in calls {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(|n| n.str()).unwrap_or("");
+                        out.push_str(&format!("<tool_call>\n<function={name}>\n"));
+                        let args = match f.get("arguments") {
+                            Some(Json::Str(s)) if !s.trim().is_empty() => Json::parse(s).map_err(|_| "Unexpected argument types. Expected dict.".to_string())?,
+                            Some(Json::Obj(o)) => Json::Obj(o.clone()),
+                            _ => Json::Null,
+                        };
+                        if let Some(kv) = args.obj() {
+                            for (an, av) in kv {
+                                out.push_str(&format!("<parameter={an}>\n"));
+                                match av {
+                                    Json::Str(s) => out.push_str(s),
+                                    v => out.push_str(&v.dump_spaced()),
+                                }
+                                out.push_str("\n</parameter>\n");
+                            }
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let c = content_text(m.get("content"), &mut images);
+                out.push_str(&format!("<|im_start|>tool\n{c}\n<|im_end|>\n"));
+            }
+            other => return Err(format!("Unexpected message role {other}. Supported roles are system, developer, user, assistant and tool.")),
+        }
+    }
+    if o.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if effort == "off" {
+            out.push_str("</think>");
+        }
+    }
+    Ok((out, images))
+}
+
 /// messages (OpenAI format) -> prompt text. Returns (prompt, image urls in order).
 pub fn render(messages: &[Json], tools: Option<&[Json]>, o: &ChatOpts) -> Result<(String, Vec<String>), String> {
     if o.family == Family::DeepSeek41 {
         return render_ds41(messages, tools, o);
+    }
+    if o.family == Family::Qwen4 {
+        return render_qwen4(messages, tools, o);
     }
     if messages.is_empty() {
         return Err("No messages provided.".into());

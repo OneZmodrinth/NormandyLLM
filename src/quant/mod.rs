@@ -15,6 +15,8 @@ pub enum GType {
     F16,
     BF16,
     Q8_0,
+    Q4_0,
+    Q5_0,
     Q2_K,
     Q3_K,
     Q4_K,
@@ -37,6 +39,8 @@ impl GType {
         Some(match id {
             0 => F32,
             1 => F16,
+            2 => Q4_0,
+            6 => Q5_0,
             8 => Q8_0,
             10 => Q2_K,
             11 => Q3_K,
@@ -62,7 +66,7 @@ impl GType {
         use GType::*;
         match self {
             F32 | F16 | BF16 => 1,
-            Q8_0 | IQ4_NL => 32,
+            Q8_0 | Q4_0 | Q5_0 | IQ4_NL => 32,
             _ => QK_K,
         }
     }
@@ -74,6 +78,8 @@ impl GType {
             F32 => 4,
             F16 | BF16 => 2,
             Q8_0 => 34,
+            Q4_0 => 18,
+            Q5_0 => 22,
             Q2_K => 84,
             Q3_K => 110,
             Q4_K => 144,
@@ -106,6 +112,8 @@ impl GType {
             F16 => "F16",
             BF16 => "BF16",
             Q8_0 => "Q8_0",
+            Q4_0 => "Q4_0",
+            Q5_0 => "Q5_0",
             Q2_K => "Q2_K",
             Q3_K => "Q3_K",
             Q4_K => "Q4_K",
@@ -196,6 +204,25 @@ fn dq_q8_0(b: &[u8], out: &mut [f32]) {
     let d = rd16(b, 0);
     for j in 0..32 {
         out[j] = (b[2 + j] as i8) as f32 * d;
+    }
+}
+
+fn dq_q4_0(b: &[u8], out: &mut [f32]) {
+    let d = rd16(b, 0);
+    for j in 0..16 {
+        out[j] = ((b[2 + j] & 0x0f) as i32 - 8) as f32 * d;
+        out[j + 16] = ((b[2 + j] >> 4) as i32 - 8) as f32 * d;
+    }
+}
+
+fn dq_q5_0(b: &[u8], out: &mut [f32]) {
+    let d = rd16(b, 0);
+    let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    for j in 0..16 {
+        let xh0 = ((qh >> j) << 4) & 0x10;
+        let xh1 = (qh >> (j + 12)) & 0x10;
+        out[j] = ((((b[6 + j] & 0x0f) as u32) | xh0) as i32 - 16) as f32 * d;
+        out[j + 16] = ((((b[6 + j] >> 4) as u32) | xh1) as i32 - 16) as f32 * d;
     }
 }
 
@@ -507,6 +534,8 @@ pub fn dequant_block(t: GType, b: &[u8], out: &mut [f32]) {
         F16 => out[0] = rd16(b, 0),
         BF16 => out[0] = bf16_to_f32(u16le(b, 0)),
         Q8_0 => dq_q8_0(b, out),
+        Q4_0 => dq_q4_0(b, out),
+        Q5_0 => dq_q5_0(b, out),
         Q2_K => dq_q2_k(b, out),
         Q3_K => dq_q3_k(b, out),
         Q4_K => dq_q4_k(b, out),

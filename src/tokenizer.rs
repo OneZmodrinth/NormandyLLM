@@ -22,6 +22,8 @@ pub struct Tokenizer {
     pub eos: Option<u32>,
     pub eot: Vec<u32>,
     pre: Pre,
+    /// llama.cpp ignore_merges: a pre-token that is a whole vocabulary entry becomes that token directly
+    ignore_merges: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -338,8 +340,10 @@ impl Tokenizer {
         if model != "gpt2" {
             return Err(format!("tokenizer model {model} is not supported yet (only byte-level BPE / gpt2)"));
         }
-        let pre = match g.str("tokenizer.ggml.pre").unwrap_or("") {
-            "qwen35" => Pre::Qwen35,
+        let pre_name = g.str("tokenizer.ggml.pre").unwrap_or("");
+        let ignore_merges = matches!(pre_name, "qwen4" | "llama3" | "llama-bpe");
+        let pre = match pre_name {
+            "qwen35" | "qwen4" => Pre::Qwen35,
             "deepseek-v3" | "joyai-llm" | "hunyuan-dense" => Pre::DeepSeek3,
             _ => Pre::Qwen2,
         };
@@ -376,7 +380,7 @@ impl Tokenizer {
             }
         }
         Ok(Tokenizer { tokens, token_type, ids, merges, specials, special_first, byte_enc, byte_dec, bos: tid("tokenizer.ggml.bos_token_id"),
-                       eos: tid("tokenizer.ggml.eos_token_id"), eot, pre })
+                       eos: tid("tokenizer.ggml.eos_token_id"), eot, pre, ignore_merges })
     }
 
     pub fn n_vocab(&self) -> usize {
@@ -390,6 +394,12 @@ impl Tokenizer {
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
         // plain BPE: only the merge rules count (a whole word can be in the vocabulary yet unreachable by merges)
         let enc: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
+        if self.ignore_merges {
+            if let Some(&id) = self.ids.get(&enc) {
+                out.push(id);
+                return;
+            }
+        }
         let mut sym: Vec<u32> = enc.chars().map(|c| {
             let mut b = [0u8; 4];
             self.ids.get(c.encode_utf8(&mut b) as &str).copied().unwrap_or(0)

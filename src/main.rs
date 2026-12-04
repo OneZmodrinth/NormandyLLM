@@ -190,6 +190,22 @@ fn main() {
             println!("{} tokens from {} bytes (load {:.2?}, encode {:.2?}, {:.1} MB/s); decode round trip {}",
                      ids.len(), text.len(), t1, dt, text.len() as f64 / dt.as_secs_f64() / 1e6, if back == text { "OK" } else { "DIFFERS" });
         }
+        "chat-render" => {
+            // normandy chat-render MODEL request.json  -> the prompt text of a chat request (template check)
+            let req = normandy::json::Json::parse(&std::fs::read_to_string(&a[3]).unwrap()).unwrap();
+            let fam = if g.str("general.architecture").unwrap_or("").starts_with("qwen4") { normandy::chat::Family::Qwen4 } else { normandy::chat::Family::Qwen35 };
+            let o = normandy::chat::ChatOpts {
+                enable_thinking: req.get("enable_thinking").and_then(|v| v.bool()).unwrap_or(true),
+                reasoning_effort: req.get("reasoning_effort").and_then(|v| v.str()).unwrap_or("").to_string(),
+                preserve_thinking: req.get("preserve_thinking").and_then(|v| v.bool()),
+                add_generation_prompt: true, family: fam };
+            let msgs = req.get("messages").and_then(|m| m.arr()).map(|a| a.to_vec()).unwrap_or_default();
+            let tools = req.get("tools").and_then(|t| t.arr()).map(|a| a.to_vec());
+            match normandy::chat::render(&msgs, tools.as_deref(), &o) {
+                Ok((p, _)) => print!("{p}"),
+                Err(e) => { eprintln!("{e}"); std::process::exit(1) }
+            }
+        }
         "detok" => {
             let tok = normandy::tokenizer::Tokenizer::from_gguf(&g).unwrap();
             for x in &a[3..] {
@@ -200,6 +216,7 @@ fn main() {
         "verify" => verify(g, Path::new(&a[3])),
         "run" => run(g, &a[3..]),
         "ds41" => ds41(g, &a[3..]),
+        "q4" => q4(g, &a[3..]),
         "selftest" => selftest(g),
         "membench" => membench(g),
         "kbench" => kbench(g, &a[3]),
@@ -275,6 +292,57 @@ fn verify(g: &'static Gguf, dir: &Path) {
 /// Chat with the model: ChatML prompt, greedy decoding, tokens streamed to stdout.
 /// DeepSeek-V4.1 reference path: raw prompt (BOS added), prints the top logits of every position (to compare with
 /// llama-eval-callback), then greedy-generates `n` tokens. NORMANDY_EXPERT_STORE=0 uses the mmap instead of the store.
+/// normandy q4 MODEL ["prompt"] [n_new] [--batch]: Qwen4 CPU reference (NORMANDY_DUMP=pos prints activations)
+fn q4(g: &'static Gguf, args: &[String]) {
+    use normandy::models::qwen4::Model;
+    let prompt = args.first().cloned().unwrap_or_else(|| "The capital of France is".into());
+    let n_new: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let batch = args.iter().any(|a| a == "--batch");
+    let tok = normandy::tokenizer::Tokenizer::from_gguf(g).unwrap();
+    let t0 = std::time::Instant::now();
+    let m = Model::load(g).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    eprintln!("[loaded in {:.2?}, {} layers]", t0.elapsed(), m.cfg.n_layer);
+    let mut ids = tok.encode(&prompt, true);
+    println!("tokens: {ids:?}");
+    let mut st = m.new_state();
+    let top = |x: &[f32]| {
+        let mut o: Vec<usize> = (0..x.len()).collect();
+        o.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+        o.truncate(5);
+        o.iter().map(|&i| format!("{i}:{:.4}", x[i])).collect::<Vec<_>>().join(" ")
+    };
+    let show = |p: usize, t: u32, logits: &[f32]| {
+        let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+        let n = logits.len();
+        println!("pos {p:3} tok {t:6}  sum {sum:.4}  first [{:.4} {:.4} {:.4}] last [{:.4} {:.4} {:.4}]  top {}",
+                 logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], top(logits));
+    };
+    let t1 = std::time::Instant::now();
+    let mut logits = Vec::new();
+    if batch {
+        logits = m.forward(&mut st, &ids);
+        show(ids.len() - 1, *ids.last().unwrap(), &logits);
+    } else {
+        for (p, &t) in ids.iter().enumerate() {
+            logits = m.forward(&mut st, &[t]);
+            show(p, t, &logits);
+        }
+    }
+    let pp = t1.elapsed();
+    let t2 = std::time::Instant::now();
+    for _ in 0..n_new {
+        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        ids.push(next);
+        print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        logits = m.forward(&mut st, &[next]);
+    }
+    println!();
+    eprintln!("[prompt {} tok in {:.2?}, gen {} tok in {:.2?} = {:.2} t/s]", ids.len() - n_new, pp, n_new, t2.elapsed(),
+              n_new as f64 / t2.elapsed().as_secs_f64().max(1e-9));
+}
+
 fn ds41(g: &'static Gguf, args: &[String]) {
     use normandy::models::deepseek41::Model;
     let prompt = args.first().cloned().unwrap_or_else(|| "The capital of France is".into());
