@@ -203,7 +203,7 @@ fn kname(t: GType) -> Result<&'static str, String> {
     use GType::*;
     Ok(match t {
         IQ2_XXS => "mmvq_iq2_xxs", IQ2_XS => "mmvq_iq2_xs", IQ2_S => "mmvq_iq2_s", IQ3_XXS => "mmvq_iq3_xxs", IQ3_S => "mmvq_iq3_s",
-        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
+        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q3_K => "mmvq_q3_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
         BF16 => "mv_bf16", F32 => "mv_f32",
         t => return Err(format!("no GPU kernel for {} yet", t.name())),
     })

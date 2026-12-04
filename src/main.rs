@@ -199,6 +199,7 @@ fn main() {
         }
         "verify" => verify(g, Path::new(&a[3])),
         "run" => run(g, &a[3..]),
+        "ds41" => ds41(g, &a[3..]),
         "selftest" => selftest(g),
         "membench" => membench(g),
         "kbench" => kbench(g, &a[3]),
@@ -272,6 +273,107 @@ fn verify(g: &'static Gguf, dir: &Path) {
 }
 
 /// Chat with the model: ChatML prompt, greedy decoding, tokens streamed to stdout.
+/// DeepSeek-V4.1 reference path: raw prompt (BOS added), prints the top logits of every position (to compare with
+/// llama-eval-callback), then greedy-generates `n` tokens. NORMANDY_EXPERT_STORE=0 uses the mmap instead of the store.
+fn ds41(g: &'static Gguf, args: &[String]) {
+    use normandy::models::deepseek41::Model;
+    let prompt = args.first().cloned().unwrap_or_else(|| "The capital of France is".into());
+    let n_new: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    if let Some(i) = args.iter().position(|a| a == "--lora") {
+        std::env::set_var("NORMANDY_LORA", &args[i + 1]);
+    }
+    let tok = normandy::tokenizer::Tokenizer::from_gguf(g).unwrap();
+    if args.iter().any(|a| a == "--gpu") {
+        return ds41_gpu(g, &tok, &prompt, n_new);
+    }
+    let t0 = std::time::Instant::now();
+    let m = Model::load(g).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    eprintln!("[loaded in {:.2?}, {} layers]", t0.elapsed(), m.cfg.n_layer);
+    let mut ids = tok.encode(&prompt, true);
+    println!("tokens: {ids:?}");
+    let mut st = m.new_state();
+    let top = |x: &[f32]| {
+        let mut o: Vec<usize> = (0..x.len()).collect();
+        o.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+        o.truncate(5);
+        o.iter().map(|&i| format!("{i}:{:.4}", x[i])).collect::<Vec<_>>().join(" ")
+    };
+    let t1 = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for (p, &t) in ids.iter().enumerate() {
+        logits = m.forward(t, &mut st);
+        let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+        let n = logits.len();
+        println!("pos {p:3} tok {t:6}  sum {sum:.4}  first [{:.4} {:.4} {:.4}] last [{:.4} {:.4} {:.4}]  top {}",
+                 logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], top(&logits));
+    }
+    let pp = t1.elapsed();
+    let t2 = std::time::Instant::now();
+    for _ in 0..n_new {
+        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        ids.push(next);
+        print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        logits = m.forward(next, &mut st);
+    }
+    println!();
+    eprintln!("[prompt {} tok in {:.2?}, gen {} tok in {:.2?} = {:.2} t/s]", ids.len() - n_new, pp, n_new, t2.elapsed(),
+              n_new as f64 / t2.elapsed().as_secs_f64().max(1e-9));
+    if let Some(st) = &m.store {
+        eprintln!("{}", st.report());
+    }
+}
+
+fn ds41_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, n_new: usize) {
+    use normandy::models::deepseek41_gpu::GpuModel;
+    let ctx: usize = std::env::var("NORMANDY_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
+    let t0 = std::time::Instant::now();
+    let mut m = GpuModel::load(g, ctx).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    let mut st = m.new_state().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    eprintln!("[loaded in {:.2?}, {} layers, context {}]", t0.elapsed(), m.cpu.cfg.n_layer, ctx);
+    let mut ids = tok.encode(prompt, true);
+    println!("tokens: {ids:?}");
+    let top = |x: &[f32]| {
+        let mut o: Vec<usize> = (0..x.len()).collect();
+        o.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+        o.truncate(5);
+        o.iter().map(|&i| format!("{i}:{:.4}", x[i])).collect::<Vec<_>>().join(" ")
+    };
+    let t1 = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for (p, &t) in ids.iter().enumerate() {
+        logits = m.forward(t, &mut st).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let n = logits.len();
+        let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+        println!("pos {p:3} tok {t:6}  sum {sum:.4}  first [{:.4} {:.4} {:.4}] last [{:.4} {:.4} {:.4}]  top {}",
+                 logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], top(&logits));
+    }
+    let pp = t1.elapsed();
+    m.t_experts = Default::default();
+    let t2 = std::time::Instant::now();
+    for _ in 0..n_new {
+        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        ids.push(next);
+        print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        logits = m.forward(next, &mut st).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    }
+    println!();
+    let dt = t2.elapsed();
+    eprintln!("[prompt {} tok in {:.2?}, gen {} tok in {:.2?} = {:.2} t/s; CPU experts+engram {:.2?}]", ids.len() - n_new, pp, n_new, dt,
+              n_new as f64 / dt.as_secs_f64().max(1e-9), m.t_experts);
+    if let Some(s) = &m.cpu.store {
+        eprintln!("{}", s.report());
+    }
+    if let Some(t) = &m.timing {
+        for (k, v) in t {
+            eprintln!("  {k:18} {:8.2} ms/token", v.as_secs_f64() * 1e3 / (ids.len()) as f64);
+        }
+    }
+}
+
 fn run(g: &'static Gguf, args: &[String]) {
     use normandy::models::qwen35::Model;
     let prompt = args.first().cloned().unwrap_or_else(|| "Hallo! Wer bist du?".into());
@@ -408,7 +510,7 @@ fn mmvq_name(t: normandy::quant::GType) -> Option<&'static str> {
     use normandy::quant::GType::*;
     Some(match t {
         IQ2_XXS => "mmvq_iq2_xxs", IQ2_XS => "mmvq_iq2_xs", IQ2_S => "mmvq_iq2_s", IQ3_XXS => "mmvq_iq3_xxs", IQ3_S => "mmvq_iq3_s",
-        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
+        IQ4_XS => "mmvq_iq4_xs", IQ1_S => "mmvq_iq1_s", IQ1_M => "mmvq_iq1_m", Q2_K => "mmvq_q2_k", Q3_K => "mmvq_q3_k", Q4_K => "mmvq_q4_k", Q5_K => "mmvq_q5_k", Q6_K => "mmvq_q6_k",
         _ => return None,
     })
 }

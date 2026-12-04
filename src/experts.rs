@@ -87,6 +87,14 @@ pub struct ExpertStore {
     route: Mutex<Vec<Vec<(u32, f32)>>>,
 }
 
+/// MemAvailable from /proc/meminfo in bytes (0 if unknown)
+pub fn available_ram() -> usize {
+    std::fs::read_to_string("/proc/meminfo").ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<usize>().ok()))
+        .map(|kb| kb * 1024).unwrap_or(0)
+}
+
 fn disk_of(p: &std::path::Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).map(|m| m.dev()).unwrap_or(0)

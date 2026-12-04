@@ -444,6 +444,12 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+/// NORMANDY_F32_ACT=1: exact f32 activations everywhere (slow; to measure the 8-bit activation noise floor)
+fn f32_activations() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("NORMANDY_F32_ACT").is_ok())
+}
+
 /// y (n x rows) = x (n x cols) * W^T on the CPU. Integer path where the type allows it.
 pub fn matmul(w: &Weight, x: &[f32], n: usize, y: &mut [f32]) {
     let _p = crate::prof::scope(w.ty.name());
@@ -451,7 +457,7 @@ pub fn matmul(w: &Weight, x: &[f32], n: usize, y: &mut [f32]) {
     let iq1_avx = matches!(w.ty, GType::IQ1_S | GType::IQ1_M) && has_avx2() && std::env::var("NORMANDY_NO_AVX").is_err();
     #[cfg(not(target_arch = "x86_64"))]
     let iq1_avx = false;
-    if !(supported(w.ty) || iq1_avx) || w.cols % QK_K != 0 {
+    if !(supported(w.ty) || iq1_avx) || w.cols % QK_K != 0 || f32_activations() {
         return crate::linalg::matmul_ref(w, x, n, y);
     }
     let xq: Vec<Q8> = (0..n).map(|i| quantize_q8(&x[i * w.cols..(i + 1) * w.cols])).collect();

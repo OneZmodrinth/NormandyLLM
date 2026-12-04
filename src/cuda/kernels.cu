@@ -55,6 +55,7 @@ template <int T> __device__ float vdot(const uint8_t* bq, int ib, const Q8& x, c
 #define T_IQ4_XS 23
 #define T_IQ1_M 29
 #define T_Q2_K 10
+#define T_Q3_K 11
 #define T_Q4_K 12
 #define T_Q5_K 13
 #define T_Q6_K 14
@@ -68,6 +69,7 @@ template <> struct Pad<T_IQ3_XXS> { static const int pre = 2, post = 0; };
 template <> struct Pad<T_IQ3_S> { static const int pre = 2, post = 0; };
 template <> struct Pad<T_IQ1_S> { static const int pre = 2, post = 0; };
 template <> struct Pad<T_Q6_K> { static const int pre = 0, post = 2; };
+template <> struct Pad<T_Q3_K> { static const int pre = 0, post = 2; };
 #define BBP(T, BB) ((BB) + Pad<T>::pre + Pad<T>::post)
 
 template <> __device__ __forceinline__ float vdot<T_IQ2_XXS>(const uint8_t* bq, int ib, const Q8& x, const void* grid, const uint8_t* ksg) {
@@ -179,6 +181,34 @@ template <> __device__ __forceinline__ float vdot<T_Q2_K>(const uint8_t* bq, int
     uint8_t c0 = bq[2 * ib], c1 = bq[2 * ib + 1];
     float d = h2f(ld16(bq + 80)), dmin = h2f(ld16(bq + 82));
     return x.d * (d * ((c0 & 15) * s0 + (c1 & 15) * s1) - dmin * ((c0 >> 4) * x0 + (c1 >> 4) * x1));
+}
+
+
+// Q3_K (110 bytes, padded to 112): hmask[32], qs[64], scales[12] (16 x 6 bit, offset 32), d (f16).
+// value l of sub-block ib (32 values, ib = 4 n + j): 2 bits of qs[32 n + l] at shift 2 j, high bit = bit (4 n + j)
+// of hmask[l]; q = low2 | high << 2 is 0..7, the weight is q - 4. The two 16-value halves have their own scales.
+__device__ __forceinline__ int q3k_dec4(const uint8_t* b, int ib, int m) {
+    int n = ib >> 2, j = ib & 3;
+    uint32_t lo = (ld32(b + 32 + 32 * n + 4 * m) >> (2 * j)) & 0x03030303u;
+    uint32_t hi = ((ld32(b + 4 * m) >> (4 * n + j)) & 0x01010101u) << 2;
+    return (int)(lo | hi);
+}
+__device__ __forceinline__ int q3k_scale(const uint8_t* b, int k) {
+    const uint8_t* sc = b + 96;
+    int lo = k < 8 ? (sc[k] & 15) : (sc[k - 8] >> 4);
+    int hi = (sc[8 + (k & 3)] >> (2 * (k >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+template <> __device__ __forceinline__ float vdot<T_Q3_K>(const uint8_t* bq, int ib, const Q8& x, const void* grid, const uint8_t* ksg) {
+    int s0 = 0, s1 = 0, x0 = 0, x1 = 0;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        int w = q3k_dec4(bq, ib, m);
+        if (m < 4) { s0 = __dp4a(w, x.qs[m], s0); x0 = __dp4a(0x01010101, x.qs[m], x0); }
+        else       { s1 = __dp4a(w, x.qs[m], s1); x1 = __dp4a(0x01010101, x.qs[m], x1); }
+    }
+    float d = h2f(ld16(bq + 108));
+    return x.d * d * ((float)q3k_scale(bq, 2 * ib) * (float)(s0 - 4 * x0) + (float)q3k_scale(bq, 2 * ib + 1) * (float)(s1 - 4 * x1));
 }
 
 __device__ __forceinline__ void k4(const uint8_t* q, int j, int& sc, int& m) {
@@ -475,6 +505,23 @@ template <int NT> __device__ __forceinline__ void vdotn_q6_k(const uint8_t* bq, 
 #pragma unroll
     for (int t = 0; t < NT; ++t) r[t] += XD(t) * (d0 * s0[t] + d1 * s1[t]);
 }
+template <int NT> __device__ __forceinline__ void vdotn_q3_k(const uint8_t* bq, int ib, const Q8* x, int xs, float* r, const void* grid, const uint8_t* ksg) {
+    int s0[NT], s1[NT], x0[NT], x1[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) s0[t] = s1[t] = x0[t] = x1[t] = 0;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        int w = q3k_dec4(bq, ib, m);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (m < 4) { s0[t] = __dp4a(w, XQ(t, m), s0[t]); x0[t] = __dp4a(0x01010101, XQ(t, m), x0[t]); }
+            else       { s1[t] = __dp4a(w, XQ(t, m), s1[t]); x1[t] = __dp4a(0x01010101, XQ(t, m), x1[t]); }
+        }
+    }
+    float d = h2f(ld16(bq + 108)), d0 = d * (float)q3k_scale(bq, 2 * ib), d1 = d * (float)q3k_scale(bq, 2 * ib + 1);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) r[t] += XD(t) * (d0 * (float)(s0[t] - 4 * x0[t]) + d1 * (float)(s1[t] - 4 * x1[t]));
+}
 template <int NT> __device__ __forceinline__ void vdotn_iq1_s(const uint8_t* bq, int ib, const Q8* x, int xs, float* r, const void* grid, const uint8_t* ksg) {
     const uint8_t* qs = bq + 2;
     uint32_t qh = ld16(bq + 34 + 2 * ib);
@@ -531,6 +578,7 @@ VDN(T_IQ3_XXS, vdotn_iq3_xxs)
 VDN(T_IQ3_S, vdotn_iq3_s)
 VDN(T_IQ4_XS, vdotn_iq4_xs)
 VDN(T_Q2_K, vdotn_q2_k)
+VDN(T_Q3_K, vdotn_q3_k)
 VDN(T_Q4_K, vdotn_q4_k)
 VDN(T_Q5_K, vdotn_q5_k)
 VDN(T_Q6_K, vdotn_q6_k)
@@ -3031,6 +3079,7 @@ MOE_MV(q4_k, T_Q4_K, 144)
 MOE_MV(q5_k, T_Q5_K, 176)
 MOE_MV(q6_k, T_Q6_K, 210)
 MOE_MV(q2_k, T_Q2_K, 84)
+MOE_MV(q3_k, T_Q3_K, 110)
 MOE_MV(iq4_xs, T_IQ4_XS, 136)
 MOE_MV(iq3_s, T_IQ3_S, 110)
 MOE_MV(iq3_xxs, T_IQ3_XXS, 98)
@@ -3060,6 +3109,210 @@ MMVQ(iq4_xs, T_IQ4_XS, 136)
 MMVQ(iq1_s, T_IQ1_S, 50)
 MMVQ(iq1_m, T_IQ1_M, 56)
 MMVQ(q2_k, T_Q2_K, 84)
+MMVQ(q3_k, T_Q3_K, 110)
 MMVQ(q4_k, T_Q4_K, 144)
 MMVQ(q5_k, T_Q5_K, 176)
 MMVQ(q6_k, T_Q6_K, 210)
+
+// ===================================================================================== DeepSeek-V4.1 (deepseek41_gpu.rs)
+__device__ __forceinline__ float block_max(float v, float* sh) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+    int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    float t = l < nw ? sh[l] : -3.0e38f;
+    for (int o = 16; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffff, t, o));
+    return t;
+}
+
+// y = x * rsqrt(mean(x^2) + eps) * w (w may be null); one block per row of d values, x and y may alias
+extern "C" __global__ void ds_rmsnorm(const float* x, const float* w, float* y, int d, float eps) {
+    __shared__ float sh[32];
+    const float* xr = x + (size_t)blockIdx.x * d;
+    float* yr = y + (size_t)blockIdx.x * d;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) s += xr[i] * xr[i];
+    float r = rsqrtf(block_sum(s, sh) / d + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = xr[i] * r * (w ? w[i] : 1.f);
+}
+
+// hyper-connection mixes of one sublayer from mix = fn . h (24 values) and h: pre (hc), post (hc), comb (hc x hc,
+// Sinkhorn-normalised); out = [pre | post | comb]. One block of 32 threads.
+extern "C" __global__ void ds_hc_mix(const float* mix, const float* h, int dh, const float* base, const float* sc, float* out,
+                                     int hc, int iters, float eps, float rms_eps) {
+    __shared__ float sh[32];
+    __shared__ float cm[64];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) s += h[i] * h[i];
+    s = block_sum(s, sh);
+    float rs = rsqrtf(s / dh + rms_eps);
+    if (threadIdx.x != 0) return;
+    for (int j = 0; j < hc; ++j) out[j] = 1.f / (1.f + __expf(-(mix[j] * rs * sc[0] + base[j]))) + eps;
+    for (int j = 0; j < hc; ++j) out[hc + j] = 2.f / (1.f + __expf(-(mix[hc + j] * rs * sc[1] + base[hc + j])));
+    for (int j = 0; j < hc; ++j) {
+        float mx = -3.0e38f;
+        for (int k = 0; k < hc; ++k) { cm[j * hc + k] = mix[2 * hc + j * hc + k] * rs * sc[2] + base[2 * hc + j * hc + k]; mx = fmaxf(mx, cm[j * hc + k]); }
+        float t = 0.f;
+        for (int k = 0; k < hc; ++k) { cm[j * hc + k] = __expf(cm[j * hc + k] - mx); t += cm[j * hc + k]; }
+        for (int k = 0; k < hc; ++k) cm[j * hc + k] = cm[j * hc + k] / t + eps;
+    }
+    for (int it = 0; it < iters; ++it) {
+        if (it > 0)
+            for (int j = 0; j < hc; ++j) {
+                float t = 0.f;
+                for (int k = 0; k < hc; ++k) t += cm[j * hc + k];
+                for (int k = 0; k < hc; ++k) cm[j * hc + k] /= t + eps;
+            }
+        for (int k = 0; k < hc; ++k) {
+            float t = 0.f;
+            for (int j = 0; j < hc; ++j) t += cm[j * hc + k];
+            for (int j = 0; j < hc; ++j) cm[j * hc + k] /= t + eps;
+        }
+    }
+    for (int i = 0; i < hc * hc; ++i) out[2 * hc + i] = cm[i];
+}
+
+// x[i] = sum_k pre[k] h[k d + i]
+extern "C" __global__ void ds_hc_pre(const float* h, const float* pre, float* x, int d, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float s = 0.f;
+    for (int k = 0; k < hc; ++k) s += pre[k] * h[(size_t)k * d + i];
+    x[i] = s;
+}
+
+// y[k d + i] = post[k] x[i] + sum_j comb[j hc + k] res[j d + i]   (mix = [pre | post | comb])
+extern "C" __global__ void ds_hc_post(const float* x, const float* res, const float* mix, float* y, int d, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    const float* post = mix + hc;
+    const float* comb = mix + 2 * hc;
+    for (int k = 0; k < hc; ++k) {
+        float s = post[k] * x[i];
+        for (int j = 0; j < hc; ++j) s += comb[j * hc + k] * res[(size_t)j * d + i];
+        y[(size_t)k * d + i] = s;
+    }
+}
+
+// rotate the last 2*npair values of each of nvec vectors (stride apart) by position pos; angle = float(pos) * freq
+// as in model.py, sin/cos in double precision
+extern "C" __global__ void ds_rope(float* x, const float* freq, int nvec, int stride, int dim, int npair, int pos, int inverse) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nvec * npair) return;
+    int v = t / npair, i = t % npair;
+    float* p = x + (size_t)v * stride + dim - 2 * npair + 2 * i;
+    float ang = (float)pos * freq[i];
+    double s, c;
+    sincos((double)ang, &s, &c);
+    if (inverse) s = -s;
+    double a = p[0], b = p[1];
+    p[0] = (float)(a * c - b * s);
+    p[1] = (float)(a * s + b * c);
+}
+
+// compressor (ratio > 1): z[d] = sum_r kv[r][d] softmax_r(score[r][d])
+extern "C" __global__ void ds_comp(const float* kv, const float* sc, float* z, int hd, int ratio) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hd) return;
+    float mx = -3.0e38f;
+    for (int r = 0; r < ratio; ++r) mx = fmaxf(mx, sc[r * hd + d]);
+    float s = 0.f, a = 0.f;
+    for (int r = 0; r < ratio; ++r) { float e = __expf(sc[r * hd + d] - mx); s += e; a += e * kv[r * hd + d]; }
+    z[d] = a / s;
+}
+
+// f32 -> f16 row store
+extern "C" __global__ void ds_store_h(const float* x, uint16_t* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = f2h(x[i]);
+}
+
+// indexer score of compressed rows: score[t] = sum_h relu(q_h . k_t) w_h. rows = list of row ids (or null: 0..n-1).
+// one warp per row; q (ih x id) staged in shared memory
+extern "C" __global__ void ds_idx_score(const float* q, const uint16_t* k, const float* w, const int* rows, int n, int ih, int id, float* out, float wsc) {
+    extern __shared__ float qs[];
+    for (int i = threadIdx.x; i < ih * id; i += blockDim.x) qs[i] = q[i];
+    __syncthreads();
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    for (int t = warp; t < n; t += nw) {
+        int r = rows ? rows[t] : t;
+        const uint16_t* kr = k + (size_t)r * id;
+        float kv[4];
+        for (int j = 0; j < 4; ++j) kv[j] = h2f(kr[lane + 32 * j]);
+        float tot = 0.f;
+        for (int h = 0; h < ih; ++h) {
+            float d = 0.f;
+            for (int j = 0; j < 4; ++j) d += qs[h * id + lane + 32 * j] * kv[j];
+            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffff, d, o);
+            tot += fmaxf(d, 0.f) * w[h];
+        }
+        if (lane == 0) out[t] = tot * wsc;
+    }
+}
+
+// sparse attention with sink, K = V: keys = the nwin window rows (f32) + the nsel selected compressed rows (f16).
+// one block (256 threads) per head; o = softmax(q.K * scale, sink) V
+extern "C" __global__ void ds_attn(const float* q, const float* win, int nwin, const uint16_t* ckv, const int* sel, int nsel,
+                                   const float* sinks, float* o, int hd, float scale) {
+    extern __shared__ float lg[];  // nwin + nsel logits
+    __shared__ float sh[32];
+    int h = blockIdx.x, nk = nwin + nsel;
+    const float* qh = q + (size_t)h * hd;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int t = warp; t < nk; t += nw) {
+        float d = 0.f;
+        if (t < nwin) { const float* kr = win + (size_t)t * hd; for (int i = lane; i < hd; i += 32) d += qh[i] * kr[i]; }
+        else { const uint16_t* kr = ckv + (size_t)sel[t - nwin] * hd; for (int i = lane; i < hd; i += 32) d += qh[i] * h2f(kr[i]); }
+        for (int s = 16; s > 0; s >>= 1) d += __shfl_xor_sync(0xffffffff, d, s);
+        if (lane == 0) lg[t] = d * scale;
+    }
+    __syncthreads();
+    float mx = -1.0e30f;
+    for (int t = threadIdx.x; t < nk; t += blockDim.x) mx = fmaxf(mx, lg[t]);
+    mx = block_max(mx, sh);
+    float s = 0.f;
+    for (int t = threadIdx.x; t < nk; t += blockDim.x) { float e = __expf(lg[t] - mx); lg[t] = e; s += e; }
+    s = block_sum(s, sh) + __expf(sinks[h] - mx);
+    __syncthreads();
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        float a = 0.f;
+        for (int t = 0; t < nwin; ++t) a += lg[t] * win[(size_t)t * hd + i];
+        for (int t = 0; t < nsel; ++t) a += lg[nwin + t] * h2f(ckv[(size_t)sel[t] * hd + i]);
+        o[(size_t)h * hd + i] = a / s;
+    }
+}
+
+// a[i] = silu(min(g, lim)) * clamp(u, -lim, lim) * wt  (lim <= 0: no clamp)
+extern "C" __global__ void ds_swiglu(const float* g, const float* u, float* a, int n, float lim, float wt) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i], uv = u[i];
+    if (lim > 0.f) { gv = fminf(gv, lim); uv = fminf(fmaxf(uv, -lim), lim); }
+    a[i] = gv / (1.f + __expf(-gv)) * uv * wt;
+}
+
+// y[i] (+)= x[i] * s  (several vectors: x/y strided by n)
+extern "C" __global__ void ds_axpy(const float* x, float* y, int n, float s) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i] * s;
+}
+
+// LoRA: y += scale * B (A x); A rank x n_in, B n_out x rank (rank <= 16); one block
+extern "C" __global__ void ds_lora(const float* x, const float* A, const float* B, float* y, int n_in, int n_out, int rank, float scale) {
+    __shared__ float sh[32];
+    __shared__ float t[16];
+    for (int r = 0; r < rank; ++r) {
+        float s = 0.f;
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) s += A[(size_t)r * n_in + i] * x[i];
+        s = block_sum(s, sh);
+        if (threadIdx.x == 0) t[r] = s;
+        __syncthreads();
+    }
+    for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
+        float a = 0.f;
+        for (int r = 0; r < rank; ++r) a += B[(size_t)o * rank + r] * t[r];
+        y[o] += scale * a;
+    }
+}

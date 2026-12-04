@@ -17,7 +17,7 @@
 //!   and the later index layers only score inside them. Output: per-head inverse RoPE, grouped low-rank Wo_a
 //!   (8 groups) then Wo_b. Softmax with a learned per-head sink.
 
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorInfo};
 use crate::linalg::Weight;
 use crate::ops::{rms_norm_inplace, sigmoid, silu};
 
@@ -185,60 +185,133 @@ pub fn rope_tail(x: &mut [f32], fr: &[f64], pos: usize, inverse: bool) {
 }
 
 /// y = W x for one vector
+/// NORMANDY_DUMP=<pos>: print intermediate vectors of that position (first/last 3 values) for reference comparison
+static DUMP_AT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-2);
+static CUR_POS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+/// position the dumps refer to (the GPU model sets it too)
+pub fn dump_pos(p: usize) {
+    CUR_POS.store(p as isize, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dump(name: &str, v: &[f32]) {
+    dump_at(name, v, false)
+}
+/// any_pos: print whatever the position (events that happen once, e.g. a compressed row being written)
+pub fn dump_at(name: &str, v: &[f32], any_pos: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if DUMP_AT.load(Relaxed) == -2 {
+        DUMP_AT.store(std::env::var("NORMANDY_DUMP").ok().and_then(|x| x.parse().ok()).unwrap_or(-1), Relaxed);
+    }
+    if DUMP_AT.load(Relaxed) < 0 || (!any_pos && DUMP_AT.load(Relaxed) != CUR_POS.load(Relaxed)) || v.len() < 6 {
+        return;
+    }
+    let n = v.len();
+    let sum: f64 = v.iter().map(|&x| x as f64).sum();
+    eprintln!("DUMP {name:>18} [{:9.4} {:9.4} {:9.4} ... {:9.4} {:9.4} {:9.4}] n={n} sum={sum:.4}",
+              v[0], v[1], v[2], v[n - 3], v[n - 2], v[n - 1]);
+}
+
 fn mv(w: &Weight, x: &[f32]) -> Vec<f32> {
     let mut y = vec![0f32; w.rows];
     crate::cpu::matmul(w, x, 1, &mut y);
     y
 }
 
-fn rms_noweight(x: &[f32], eps: f32) -> f32 {
+pub(crate) fn rms_noweight(x: &[f32], eps: f32) -> f32 {
     let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
     (1.0 / (ms + eps as f64).sqrt()) as f32
 }
 
-struct Layer {
-    attn_norm: Vec<f32>,
-    ffn_norm: Vec<f32>,
-    sinks: Vec<f32>,
-    wq_a: Weight,
-    q_norm: Vec<f32>,
-    wq_b: Weight,
-    wkv: Weight,
-    kv_norm: Vec<f32>,
-    wo_a: Weight,
-    wo_b: Weight,
-    hc_attn: (Weight, Vec<f32>, Vec<f32>), // fn, base, scale
-    hc_ffn: (Weight, Vec<f32>, Vec<f32>),
-    comp: Option<(Weight, Option<Weight>, Vec<f32>)>, // compressor wkv, wgate (ratio > 1), norm
-    idx_k: Option<(Weight, Vec<f32>)>,                // indexer wk + k_norm (kv sources)
-    idx_q: Option<(Weight, Weight)>,                  // indexer wq_b + weights_proj (index sources)
-    engram: Option<(Weight, Weight, Vec<f32>)>,       // table, wkv, q*k weight [hc][d]
-    router: Weight,
-    bias: Vec<f32>,
-    gate_e: Weight,
-    up_e: Weight,
-    down_e: Weight,
-    sh: (Weight, Weight, Weight),
+/// low-rank adapter of one weight (GGUF LoRA): y += scale * B (A x)
+pub struct Lora {
+    pub a: Vec<f32>, // rank x n_in
+    pub b: Vec<f32>, // n_out x rank
+    pub rank: usize,
+    pub n_in: usize,
+    pub n_out: usize,
+    pub scale: f32,
+}
+
+impl Lora {
+    pub fn apply(&self, x: &[f32], y: &mut [f32]) {
+        let t: Vec<f32> = (0..self.rank).map(|r| {
+            self.a[r * self.n_in..(r + 1) * self.n_in].iter().zip(x).map(|(a, b)| (*a as f64) * (*b as f64)).sum::<f64>() as f32
+        }).collect();
+        for (o, yo) in y.iter_mut().enumerate().take(self.n_out) {
+            *yo += self.scale * (0..self.rank).map(|r| self.b[o * self.rank + r] * t[r]).sum::<f32>();
+        }
+    }
+}
+
+/// LoRA adapters of a GGUF adapter file (NORMANDY_LORA): base tensor name -> adapter. Scale: alpha / rank (alpha 0:
+/// 1) times NORMANDY_LORA_SCALE. E.g. the abliteration LoRA of DeepSeek-V4.1 on the original quants.
+pub fn load_loras() -> Result<std::collections::HashMap<String, Lora>, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(path) = std::env::var("NORMANDY_LORA") else { return Ok(out) };
+    let g: &'static Gguf = Box::leak(Box::new(Gguf::open(std::path::Path::new(&path))?));
+    let alpha = g.f32("adapter.lora.alpha").unwrap_or(0.0);
+    let user: f32 = std::env::var("NORMANDY_LORA_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    for t in &g.tensors {
+        let Some(base) = t.name.strip_suffix(".lora_a") else { continue };
+        let tb = g.tensor(&format!("{base}.lora_b")).ok_or_else(|| format!("{base}: lora_b missing"))?;
+        let a = Weight::from(g, t).to_f32();
+        let b = Weight::from(g, tb).to_f32();
+        let (rank, n_in) = (t.rows(), t.cols());
+        let n_out = tb.rows();
+        let scale = user * if alpha > 0.0 { alpha / rank as f32 } else { 1.0 };
+        out.insert(base.to_string(), Lora { a, b, rank, n_in, n_out, scale });
+    }
+    eprintln!("[lora] {}: {} adapted weights", path, out.len());
+    Ok(out)
+}
+
+pub(crate) struct Layer {
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) sinks: Vec<f32>,
+    pub(crate) wq_a: Weight,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) wq_b: Weight,
+    pub(crate) wkv: Weight,
+    pub(crate) kv_norm: Vec<f32>,
+    pub(crate) wo_a: Weight,
+    pub(crate) wo_b: Weight,
+    pub(crate) hc_attn: (Weight, Vec<f32>, Vec<f32>), // fn, base, scale
+    pub(crate) hc_ffn: (Weight, Vec<f32>, Vec<f32>),
+    pub(crate) comp: Option<(Weight, Option<Weight>, Vec<f32>)>, // compressor wkv, wgate (ratio > 1), norm
+    pub(crate) idx_k: Option<(Weight, Vec<f32>)>,                // indexer wk + k_norm (kv sources)
+    pub(crate) idx_q: Option<(Weight, Weight)>,                  // indexer wq_b + weights_proj (index sources)
+    pub(crate) engram: Option<(Weight, Weight, Vec<f32>)>,       // table, wkv, q*k weight [hc][d]
+    pub(crate) router: Weight,
+    pub(crate) bias: Vec<f32>,
+    pub(crate) gate_e: Weight,
+    pub(crate) up_e: Weight,
+    pub(crate) down_e: Weight,
+    pub(crate) sh: (Weight, Weight, Weight),
+    pub(crate) lora_wo_b: Option<Lora>,
+    pub(crate) lora_sh_down: Option<Lora>,
 }
 
 /// Per-sequence state.
 pub struct State {
     pub pos: usize,
-    window: Vec<Vec<f32>>,        // [layer][window * head_dim] ring of post-RoPE rows
-    comp_kv: Vec<Vec<f32>>,       // [layer (kv sources)][n * head_dim] post-RoPE compressed rows
-    comp_ik: Vec<Vec<f32>>,       // [layer (kv sources)][n * idx_dim] index keys
-    cstate: Vec<(Vec<f32>, Vec<f32>)>, // compressor tail: kv, score [ratio * head_dim]
-    toks: Vec<u32>,               // engram-compressed ids of the sequence so far (u32::MAX = dead)
+    pub(crate) window: Vec<Vec<f32>>,        // [layer][window * head_dim] ring of post-RoPE rows
+    pub(crate) comp_kv: Vec<Vec<f32>>,       // [layer (kv sources)][n * head_dim] post-RoPE compressed rows
+    pub(crate) comp_ik: Vec<Vec<f32>>,       // [layer (kv sources)][n * idx_dim] index keys
+    pub(crate) cstate: Vec<(Vec<f32>, Vec<f32>)>, // compressor tail: kv, score [ratio * head_dim]
+    pub(crate) toks: Vec<u32>,               // engram-compressed ids of the sequence so far (u32::MAX = dead)
 }
 
 pub struct Model {
     pub cfg: Config,
-    embd: Weight,
-    out_norm: Vec<f32>,
-    head: Weight,
-    layers: Vec<Layer>,
-    fr_base: Vec<f64>,
-    fr_comp: Vec<f64>,
+    /// routed experts read through the tiered store (RAM LRU + O_DIRECT from every disk copy) instead of the mmap
+    pub store: Option<std::sync::Arc<crate::experts::ExpertStore>>,
+    pub(crate) embd: Weight,
+    pub(crate) out_norm: Vec<f32>,
+    pub(crate) head: Weight,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) fr_base: Vec<f64>,
+    pub(crate) fr_comp: Vec<f64>,
 }
 
 impl Model {
@@ -246,6 +319,7 @@ impl Model {
         let cfg = Config::from_gguf(g)?;
         let w = |n: &str| g.tensor(n).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {n}"));
         let v = |n: &str| w(n).map(|x| x.to_f32());
+        let mut loras = load_loras()?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{il}.{s}");
@@ -287,10 +361,25 @@ impl Model {
                 up_e: w(&p("ffn_up_exps.weight"))?,
                 down_e: w(&p("ffn_down_exps.weight"))?,
                 sh: (w(&p("ffn_gate_shexp.weight"))?, w(&p("ffn_up_shexp.weight"))?, w(&p("ffn_down_shexp.weight"))?),
+                lora_wo_b: loras.remove(&p("attn_output_b.weight")),
+                lora_sh_down: loras.remove(&p("ffn_down_shexp.weight")),
             });
         }
         let yarn = (cfg.yarn_orig > 0.0).then_some((cfg.yarn_orig, cfg.yarn_factor, cfg.beta_fast, cfg.beta_slow));
+        // experts (197 GB in Q2_K) never fit in RAM: read them through the expert store unless NORMANDY_EXPERT_STORE=0
+        let store = if std::env::var("NORMANDY_EXPERT_STORE").map(|v| v != "0").unwrap_or(true) {
+            let ram_gb: f64 = std::env::var("NORMANDY_EXPERT_RAM_GB").ok().and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| (crate::experts::available_ram() as f64 / 1e9 * 0.5).max(1.0));
+            let tensors = |il: usize| -> Option<[&'static TensorInfo; 3]> {
+                let t = |n: &str| g.tensor(&format!("blk.{il}.ffn_{n}_exps.weight"));
+                Some([t("gate")?, t("up")?, t("down")?])
+            };
+            Some(crate::experts::ExpertStore::open(g, cfg.n_layer, tensors, (ram_gb * 1e9) as usize)?)
+        } else {
+            None
+        };
         Ok(Model {
+            store,
             fr_base: rope_freqs(cfg.rope_dim, cfg.rope_base, None),
             fr_comp: rope_freqs(cfg.rope_dim, cfg.comp_rope_base, yarn),
             embd: w("token_embd.weight")?,
@@ -315,7 +404,7 @@ impl Model {
     }
 
     /// pre / post / comb of one sublayer (Block.hc_mixes + hc_split_sinkhorn)
-    fn hc_mixes(&self, h: &[f32], m: &(Weight, Vec<f32>, Vec<f32>)) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    pub(crate) fn hc_mixes(&self, h: &[f32], m: &(Weight, Vec<f32>, Vec<f32>)) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let c = &self.cfg;
         let hc = c.hc;
         let rs = rms_noweight(h, c.eps);
@@ -396,7 +485,7 @@ impl Model {
         out
     }
 
-    fn engram(&self, il: usize, e: usize, st: &State, h: &mut [f32]) {
+    pub(crate) fn engram(&self, il: usize, e: usize, st: &State, h: &mut [f32]) {
         let c = &self.cfg;
         let (table, wkv, qk) = self.layers[il].engram.as_ref().unwrap();
         let ids = self.engram_ids(st, e);
@@ -435,6 +524,8 @@ impl Model {
         let mut kv = mv(&l.wkv, x);
         rms_norm_inplace(&mut kv, &l.kv_norm, c.eps);
         rope_tail(&mut kv, fr, pos, false);
+        dump(&format!("kv-{il}"), &kv);
+        dump(&format!("q-{il}"), &q);
         let slot = pos % c.window;
         st.window[il][slot * hd..(slot + 1) * hd].copy_from_slice(&kv);
         // keys: the window, then the selected compressed rows
@@ -469,13 +560,16 @@ impl Model {
                     }
                 };
                 if let Some(mut z) = lat {
+                    dump_at(&format!("comp_kv_norm-{il}@{pos}"), &z, true);
                     let gpos = pos + 1 - ratio; // a latent stands for the first token of its group
                     let (wk, kn) = l.idx_k.as_ref().unwrap();
                     let mut ik = mv(wk, &z);
                     rms_norm_inplace(&mut ik, kn, c.eps);
                     rope_tail(&mut ik, fr, gpos, false);
                     st.comp_ik[il].extend_from_slice(&ik);
+                    dump_at(&format!("idx_k_new-{il}@{pos}"), &ik, true);
                     rope_tail(&mut z, fr, gpos, false);
+                    dump_at(&format!("comp_kv_rope-{il}@{pos}"), &z, true);
                     st.comp_kv[il].extend_from_slice(&z);
                 }
             }
@@ -567,10 +661,18 @@ impl Model {
             let y = mv(&wg, &o[g * gin..(g + 1) * gin]);
             oa[g * c.o_lora..(g + 1) * c.o_lora].copy_from_slice(&y);
         }
-        mv(&l.wo_b, &oa)
+        let mut y = mv(&l.wo_b, &oa);
+        if let Some(lo) = &l.lora_wo_b {
+            lo.apply(&oa, &mut y);
+        }
+        y
     }
 
-    fn expert(&self, g: &Weight, u: &Weight, d: &Weight, x: &[f32], wt: f32) -> Vec<f32> {
+    pub(crate) fn expert(&self, g: &Weight, u: &Weight, d: &Weight, x: &[f32], wt: f32) -> Vec<f32> {
+        self.expert_lora(g, u, d, x, wt, None)
+    }
+
+    pub(crate) fn expert_lora(&self, g: &Weight, u: &Weight, d: &Weight, x: &[f32], wt: f32, lora: Option<&Lora>) -> Vec<f32> {
         let lim = self.cfg.swiglu_limit;
         let gv = mv(g, x);
         let uv = mv(u, x);
@@ -578,14 +680,22 @@ impl Model {
             let (g, u) = if lim > 0.0 { (g.min(lim), u.clamp(-lim, lim)) } else { (g, u) };
             silu(g) * u * wt
         }).collect();
-        mv(d, &a)
+        let mut y = mv(d, &a);
+        if let Some(lo) = lora {
+            lo.apply(&a, &mut y);
+        }
+        y
     }
 
     /// routed experts of a layer for x: (expert ids, weights)
     pub fn route(&self, il: usize, x: &[f32]) -> (Vec<usize>, Vec<f32>) {
+        self.route_logits(il, &mv(&self.layers[il].router, x))
+    }
+
+    /// routing from the router logits (sqrt(softplus) scores, top-k by score + bias, renormalised, scaled)
+    pub fn route_logits(&self, il: usize, lg: &[f32]) -> (Vec<usize>, Vec<f32>) {
         let c = &self.cfg;
         let l = &self.layers[il];
-        let lg = mv(&l.router, x);
         let sc: Vec<f32> = lg.iter().map(|&v| {
             let sp = if v > 20.0 { v } else { v.exp().ln_1p() };
             sp.sqrt()
@@ -602,15 +712,82 @@ impl Model {
         (ids, w)
     }
 
-    fn moe(&self, il: usize, x: &[f32]) -> Vec<f32> {
+    /// sum of the routed experts (no shared expert) - the GPU model runs these on the CPU through the store
+    pub(crate) fn routed(&self, il: usize, x: &[f32], ids: &[usize], wts: &[f32]) -> Vec<f32> {
         let c = &self.cfg;
         let l = &self.layers[il];
-        let (ids, wts) = self.route(il, x);
+        let mut y = vec![0f32; c.n_embd];
+        if let Some(st) = &self.store {
+            use crate::experts::Key;
+            st.record(il, ids, wts);
+            let keys: Vec<Key> = ids.iter().map(|&e| Key { layer: il as u16, expert: e as u16 }).collect();
+            let got = st.get(&keys);
+            for ((_, parts), &wt) in got.iter().zip(wts) {
+                // SAFETY: the slots stay pinned (never reused) until `release` below
+                let stat = |b: &[u8]| -> &'static [u8] { unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) } };
+                let g = Weight { ty: l.gate_e.ty, rows: c.n_ff, cols: l.gate_e.cols, data: stat(parts[0]) };
+                let u = Weight { ty: l.up_e.ty, rows: c.n_ff, cols: l.up_e.cols, data: stat(parts[1]) };
+                let d = Weight { ty: l.down_e.ty, rows: c.n_embd, cols: l.down_e.cols, data: stat(parts[2]) };
+                let ye = self.expert(&g, &u, &d, x, wt);
+                y.iter_mut().zip(&ye).for_each(|(a, b)| *a += b);
+            }
+            st.release(&got.iter().map(|(s, _)| *s).collect::<Vec<_>>());
+            return y;
+        }
         let view = |w: &Weight, e: usize, rows: usize| {
             let rb = w.row_bytes();
             Weight { ty: w.ty, rows, cols: w.cols, data: &w.data[e * rows * rb..(e + 1) * rows * rb] }
         };
-        let mut y = self.expert(&l.sh.0, &l.sh.1, &l.sh.2, x, 1.0);
+        for (&e, &wt) in ids.iter().zip(wts) {
+            let ye = self.expert(&view(&l.gate_e, e, c.n_ff), &view(&l.up_e, e, c.n_ff), &view(&l.down_e, e, c.n_embd), x, wt);
+            y.iter_mut().zip(&ye).for_each(|(a, b)| *a += b);
+        }
+        y
+    }
+
+    /// queue reads of the experts the router of layer il would pick for x (pre-gating)
+    pub(crate) fn prefetch_guess(&self, il: usize, x: &[f32]) {
+        if let (Some(st), true) = (&self.store, il < self.cfg.n_layer) {
+            use crate::experts::Key;
+            let (next, _) = self.route(il, x);
+            st.prefetch(&next.iter().map(|&e| Key { layer: il as u16, expert: e as u16 }).collect::<Vec<_>>());
+        }
+    }
+
+    fn moe(&self, il: usize, x: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let l = &self.layers[il];
+        let (ids, wts) = self.route(il, x);
+        let mut y = self.expert_lora(&l.sh.0, &l.sh.1, &l.sh.2, x, 1.0, l.lora_sh_down.as_ref());
+        dump("ffn_shexp", &y);
+        dump("moe_logits", &mv(&l.router, x));
+        if let Some(st) = &self.store {
+            use crate::experts::Key;
+            // pre-gating: the next layer's router on this layer's input is a good guess of its experts (the residual
+            // stream changes slowly) - queue those reads now so they overlap with this layer's compute
+            if il + 1 < c.n_layer {
+                let (next, _) = self.route(il + 1, x);
+                st.prefetch(&next.iter().map(|&e| Key { layer: (il + 1) as u16, expert: e as u16 }).collect::<Vec<_>>());
+            }
+            st.record(il, &ids, &wts);
+            let keys: Vec<Key> = ids.iter().map(|&e| Key { layer: il as u16, expert: e as u16 }).collect();
+            let got = st.get(&keys);
+            for ((_, parts), &wt) in got.iter().zip(&wts) {
+                // SAFETY: the slots stay pinned (never reused) until `release` below
+                let stat = |b: &[u8]| -> &'static [u8] { unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) } };
+                let g = Weight { ty: l.gate_e.ty, rows: c.n_ff, cols: l.gate_e.cols, data: stat(parts[0]) };
+                let u = Weight { ty: l.up_e.ty, rows: c.n_ff, cols: l.up_e.cols, data: stat(parts[1]) };
+                let d = Weight { ty: l.down_e.ty, rows: c.n_embd, cols: l.down_e.cols, data: stat(parts[2]) };
+                let ye = self.expert(&g, &u, &d, x, wt);
+                y.iter_mut().zip(&ye).for_each(|(a, b)| *a += b);
+            }
+            st.release(&got.iter().map(|(s, _)| *s).collect::<Vec<_>>());
+            return y;
+        }
+        let view = |w: &Weight, e: usize, rows: usize| {
+            let rb = w.row_bytes();
+            Weight { ty: w.ty, rows, cols: w.cols, data: &w.data[e * rows * rb..(e + 1) * rows * rb] }
+        };
         for (&e, &wt) in ids.iter().zip(&wts) {
             let ye = self.expert(&view(&l.gate_e, e, c.n_ff), &view(&l.up_e, e, c.n_ff), &view(&l.down_e, e, c.n_embd), x, wt);
             y.iter_mut().zip(&ye).for_each(|(a, b)| *a += b);
@@ -623,8 +800,10 @@ impl Model {
         let c = &self.cfg;
         let (d, hc) = (c.n_embd, c.hc);
         st.toks.push(c.engram_map.get(tok as usize).copied().unwrap_or(u32::MAX));
+        CUR_POS.store(st.pos as isize, std::sync::atomic::Ordering::Relaxed);
         let mut e0 = vec![0f32; d];
         self.embd.row(tok as usize, &mut e0);
+        dump("embd", &e0);
         let mut h: Vec<f32> = (0..hc).flat_map(|_| e0.iter().cloned()).collect();
         let mut pre_prev: Option<Vec<f32>> = None;
         let mut topk_of: Vec<Vec<usize>> = vec![Vec::new(); c.n_layer];
@@ -640,17 +819,25 @@ impl Model {
                 None => h[..d].to_vec(),
             };
             rms_norm_inplace(&mut x, &l.attn_norm, c.eps);
+            dump(&format!("attn_norm-{il}"), &x);
             let a = self.attention(il, &x, st, &mut topk_of, &mut cand);
+            dump(&format!("attn_out-{il}"), &a);
             h = self.hc_post(&a, &h, &apost, &acomb);
+            dump(&format!("hc_attn_post-{il}"), &h);
             let (fpre, fpost, fcomb) = self.hc_mixes(&h, &l.hc_ffn);
             let mut x = self.hc_pre(&h, &apre);
             rms_norm_inplace(&mut x, &l.ffn_norm, c.eps);
+            dump(&format!("ffn_norm-{il}"), &x);
             let f = self.moe(il, &x);
+            dump(&format!("ffn_out-{il}"), &f);
             h = self.hc_post(&f, &h, &fpost, &fcomb);
+            dump(&format!("l_last-{il}"), &h);
             pre_prev = Some(fpre);
         }
         let mut x = self.hc_pre(&h, pre_prev.as_ref().unwrap());
+        dump("hc_out", &x);
         rms_norm_inplace(&mut x, &self.out_norm, c.eps);
+        dump("result_norm", &x);
         st.pos += 1;
         mv(&self.head, &x)
     }

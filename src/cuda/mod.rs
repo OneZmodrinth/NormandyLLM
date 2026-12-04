@@ -362,7 +362,7 @@ pub fn block_pad(t: crate::quant::GType) -> (usize, usize) {
     use crate::quant::GType::*;
     match t {
         IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S => (2, 0),
-        Q6_K => (0, 2),
+        Q6_K | Q3_K => (0, 2),
         _ => (0, 0),
     }
 }
