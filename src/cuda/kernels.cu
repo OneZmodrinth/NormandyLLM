@@ -3439,7 +3439,7 @@ extern "C" __global__ void q4_ring_store(const float* src, float* ring, int pos0
 }
 // pooled keys of blocks b0 .. b0 + gridDim.x - 1: mean of the kp raw rows, RMSNorm * kn, RoPE at the first member, f16
 extern "C" __global__ void q4_idx_pool(const float* ring, const float* kn, unsigned short* pooled, int b0, int R, int kp, int id,
-                                       int n_rot, float base, float eps) {
+                                       int n_rot, float base, float eps, int rope_delta) {
     __shared__ float sh[32];
     __shared__ float row[512];
     int b = b0 + blockIdx.x;
@@ -3455,7 +3455,7 @@ extern "C" __global__ void q4_idx_pool(const float* ring, const float* kn, unsig
     float sc = rsqrtf(ss / id + eps);
     for (int i = threadIdx.x; i < id; i += blockDim.x) row[i] = row[i] * sc * kn[i];
     __syncthreads();
-    rope_row(row, b * kp, n_rot, base, threadIdx.x, blockDim.x);
+    rope_row(row, b * kp + rope_delta, n_rot, base, threadIdx.x, blockDim.x);
     __syncthreads();
     for (int i = threadIdx.x; i < id; i += blockDim.x) pooled[(size_t)b * id + i] = f2h(row[i]);
 }

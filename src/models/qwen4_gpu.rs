@@ -504,7 +504,8 @@ impl GpuModel {
         let (b0, b1) = (pos / kp, (pos + n) / kp);
         if b1 > b0 {
             dev.launch("q4_idx_pool", (b1 - b0) as u32, 128, 0, &[Arg::P(ring), Arg::P(w.ik_norm.ptr), Arg::P(pooled), Arg::I(b0 as i32),
-                Arg::I(dm.ring as i32), Arg::I(kp as i32), Arg::I(id as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps)])?;
+                Arg::I(dm.ring as i32), Arg::I(kp as i32), Arg::I(id as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps),
+                Arg::I(self.rope_delta as i32)])?;
         }
         Ok(())
     }
