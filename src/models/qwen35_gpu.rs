@@ -286,9 +286,15 @@ impl GpuModel {
         let devs: Vec<Device> = ids.iter().map(|&i| Device::open(i)).collect::<Result<_, _>>()?;
         let w = |nm: &str| g.tensor(nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
         let is_exp = |n: &str| n.ends_with("_exps.weight");
-        let blk_bytes = |il: usize| -> usize { g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && !is_exp(&t.name)).map(|t| t.nbytes()).sum() };
+        // bytes on the device: the file's + the pad bytes of the repacked blocks (+ small f32 vectors uploaded as f32)
+        let dev_bytes = |t: &crate::gguf::TensorInfo| -> usize {
+            let (a, b) = crate::cuda::block_pad(t.ty);
+            let nb = if t.ty.block_bytes() > 0 { t.nbytes() / t.ty.block_bytes() } else { 0 };
+            t.nbytes() + nb * (a + b) + if t.dims.len() < 2 || t.dims[1] <= 1 { t.n_elems() as usize * 4 } else { 0 }
+        };
+        let blk_bytes = |il: usize| -> usize { g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && !is_exp(&t.name)).map(|t| dev_bytes(t)).sum() };
         let exp_bytes: Vec<usize> = (0..cfg.n_layer)
-            .map(|il| g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && is_exp(&t.name)).map(|t| t.nbytes()).sum()).collect();
+            .map(|il| g.tensors.iter().filter(|t| t.name.starts_with(&format!("blk.{il}.")) && is_exp(&t.name)).map(|t| dev_bytes(t)).sum()).collect();
         let moe = cfg.n_expert > 0;
         // per-token work of a layer: its dense weights + the active share of its experts
         let layer_bytes: Vec<usize> = (0..cfg.n_layer)
@@ -302,10 +308,11 @@ impl GpuModel {
         let pooled = if is_q4 { q4::pooled_bytes(g, max_ctx) } else { 0 };
         let max_draft: usize = std::env::var("NORMANDY_DRAFT").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 4);
         let state_per_layer = (1 + PS_SLOTS + max_draft) * (cfg.v_heads * cfg.k_dim * cfg.v_dim() * 4 + (cfg.d_conv - 1) * cfg.conv_ch() * 4);
-        let scratch_bytes = if is_q4 { 300 << 20 } else { 180 << 20 };
+        let scratch_bytes = if is_q4 { 120 << 20 } else { 180 << 20 };
         // repacked weights are a few % larger than in the file (pad bytes per block)
-        let wb = |b: usize| b + b / 25;
-        let mut budget: Vec<isize> = devs.iter().map(|d| d.mem_info().0 as isize - (500 << 20) - scratch_bytes as isize).collect();
+        let wb = |b: usize| b + b / 200 + (1 << 20);
+        let reserve: isize = std::env::var("NORMANDY_VRAM_RESERVE_MB").ok().and_then(|v| v.parse::<isize>().ok()).unwrap_or(if is_q4 { 300 } else { 500 }) << 20;
+        let mut budget: Vec<isize> = devs.iter().map(|d| d.mem_info().0 as isize - reserve - scratch_bytes as isize).collect();
         // prompt chunk: larger for MoE (CPU experts then see more tokens per expert)
         let chunk: usize = std::env::var("NORMANDY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK).clamp(64, 4096);
         budget[0] -= (wb(out_bytes) + MAX_LOGITS * cfg.n_vocab * 4 + 4 * chunk * cfg.n_embd * 4) as isize; // LM head, logits, MTP buffers
@@ -372,8 +379,64 @@ impl GpuModel {
             if has_mtp {
                 used[0] += (kv_per_tok * min_ctx) as isize;
             }
+            // two GPUs: try every split point (layers [0, k) on GPU 0); dense parts + KV first, then experts into the
+            // room left; most expert layers on the GPUs wins, then the best bandwidth balance
+            if devs.len() == 2 && std::env::var("NORMANDY_OLD_PLACEMENT").is_err() {
+                let l = cfg.n_layer;
+                let mut best: Option<(usize, f64, Vec<usize>, Vec<bool>)> = None;
+                for k in 1..l {
+                    let asg: Vec<usize> = (0..l).map(|il| (il >= k) as usize).collect();
+                    let mut room: Vec<isize> = (0..2).map(|d| budget[d] - used[d]).collect();
+                    for il in 0..l {
+                        room[asg[il]] -= (need[il] + kv_l(il)) as isize;
+                    }
+                    if room.iter().any(|&x| x < 0) {
+                        continue;
+                    }
+                    let mut ex = vec![false; l];
+                    // experts first on the faster-to-fill device order: layers in order, each where it lives
+                    for il in 0..l {
+                        let e = wb(exp_bytes[il]) as isize;
+                        if il + cpu_only < l && room[asg[il]] >= e {
+                            room[asg[il]] -= e;
+                            ex[il] = true;
+                        }
+                    }
+                    let n = ex.iter().filter(|&&x| x).count();
+                    let mut work = [0f64; 2];
+                    for il in 0..l {
+                        work[asg[il]] += (blk_bytes(il) + if ex[il] { exp_bytes[il] * cfg.n_expert_used / cfg.n_expert } else { 0 }) as f64;
+                    }
+                    work[0] += extra0 as f64;
+                    let t = (work[0] / bw[0]).max(work[1] / bw[1]);
+                    if best.as_ref().map_or(true, |b| n > b.0 || (n == b.0 && t < b.1)) {
+                        best = Some((n, t, asg, ex));
+                    }
+                }
+                if let (Some((_, _, asg, ex)), true) = (&best, std::env::var("NORMANDY_VERBOSE").is_ok()) {
+                    for d in 0..2 {
+                        let dense: usize = (0..l).filter(|&il| asg[il] == d).map(|il| need[il] + kv_l(il)).sum();
+                        let exps: usize = (0..l).filter(|&il| asg[il] == d && ex[il]).map(|il| wb(exp_bytes[il])).sum();
+                        eprintln!("[normandy] placement dev {d}: budget {:.2} GB, dense+kv {:.2} GB, experts {:.2} GB ({} layers), left {:.2} GB",
+                                  budget[d] as f64 / 1e9, dense as f64 / 1e9, exps as f64 / 1e9, (0..l).filter(|&il| asg[il] == d && ex[il]).count(),
+                                  (budget[d] - used[d] - dense as isize - exps as isize) as f64 / 1e9);
+                    }
+                }
+                if let Some((_, _, asg, ex)) = best {
+                    for il in 0..l {
+                        assign[il] = asg[il];
+                        exp_gpu[il] = ex[il];
+                        if ex[il] {
+                            need[il] += wb(exp_bytes[il]);
+                        }
+                    }
+                }
+            }
             let mut d = 0;
             for il in 0..cfg.n_layer {
+                if devs.len() == 2 && std::env::var("NORMANDY_OLD_PLACEMENT").is_err() {
+                    break;
+                }
                 let full = (need[il] + wb(exp_bytes[il]) + kv_l(il)) as isize;
                 while d < devs.len() && used[d] + full > budget[d] {
                     d += 1;

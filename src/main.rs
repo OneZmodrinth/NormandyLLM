@@ -408,6 +408,15 @@ fn q4_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, 
     let mut m = GpuModel::load(g, ctx).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     let mut st = m.new_state().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     eprintln!("[loaded in {:.2?}, context {}]", t0.elapsed(), m.max_ctx);
+    if std::env::var("NORMANDY_VERBOSE").is_ok() {
+        for d in &m.devs {
+            eprintln!("[normandy] {} with state: {:.2} GB free", d.name, d.mem_info().0 as f64 / 1e9);
+        }
+    }
+    // as the server does while decoding (not during prefill): a sleeping kernel keeps the GPUs clocked up
+    let ka = |m: &mut GpuModel, on: bool| for d in m.devs.iter_mut() {
+        let _ = if on { d.keepalive_start(600_000) } else { d.keepalive_stop() };
+    };
     let reps: usize = std::env::var("NORMANDY_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     for rep in 1..reps {
         // warm-up / benchmark repetitions: same prompt + generation, fresh context
@@ -417,8 +426,10 @@ fn q4_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, 
         }
         m.reset(&mut st).unwrap();
         let t = std::time::Instant::now();
+        ka(&mut m, false);
         let mut lg = m.forward(&mut st, &ids0).unwrap();
         let pp = t.elapsed();
+        ka(&mut m, true);
         let t = std::time::Instant::now();
         for _ in 0..n_new {
             let next = lg.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
@@ -437,9 +448,11 @@ fn q4_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, 
         o.truncate(5);
         o.iter().map(|&i| format!("{i}:{:.4}", x[i])).collect::<Vec<_>>().join(" ")
     };
+    ka(&mut m, false);
     let t1 = std::time::Instant::now();
     let mut logits = m.forward(&mut st, &ids).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     let pp = t1.elapsed();
+    ka(&mut m, true);
     let n = logits.len();
     let sum: f64 = logits.iter().map(|&v| v as f64).sum();
     println!("pos {:3} tok {:6}  sum {sum:.4}  first [{:.4} {:.4} {:.4}] last [{:.4} {:.4} {:.4}]  top {}", ids.len() - 1, ids[ids.len() - 1],
