@@ -579,3 +579,156 @@ pub fn dequant_row(t: GType, src: &[u8], out: &mut [f32]) {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------ quantization
+
+fn f32_to_f16_bits(f: f32) -> u16 {
+    // round to nearest even (normal range; tiny values flush to zero, which a scale never needs)
+    let b = f.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let man = b & 0x7f_ffff;
+    if exp <= 0 {
+        // subnormal: k * 2^-24
+        let k = (f.abs() as f64 * 16777216.0).round_ties_even() as u32;
+        return sign | k.min(0x400) as u16;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    let mut h = (sign as u32) | ((exp as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
+        h += 1;
+    }
+    h as u16
+}
+
+fn nearest_int(f: f32) -> i32 {
+    f.round_ties_even() as i32
+}
+
+/// ggml make_qx_quants (rmse_type 1: weights x^2): scale of a group and its levels L (+nmax offset)
+fn make_qx_quants(x: &[f32], nmax: i32, l: &mut [i8]) -> f32 {
+    let (mut max, mut amax) = (0f32, 0f32);
+    for &v in x {
+        if v.abs() > amax {
+            amax = v.abs();
+            max = v;
+        }
+    }
+    if amax < 1e-15 {
+        l.iter_mut().for_each(|v| *v = 0);
+        return 0.0;
+    }
+    let lv = |iscale: f32, v: f32| nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+    let mut iscale = -(nmax as f32) / max;
+    let (mut sumlx, mut suml2) = (0f32, 0f32);
+    for (i, &v) in x.iter().enumerate() {
+        let q = lv(iscale, v);
+        l[i] = (q + nmax) as i8;
+        let w = v * v;
+        sumlx += w * v * q as f32;
+        suml2 += w * (q * q) as f32;
+    }
+    let mut scale = if suml2 > 0.0 { sumlx / suml2 } else { 0.0 };
+    let mut best = scale * sumlx;
+    for is in -9..=9 {
+        if is == 0 {
+            continue;
+        }
+        iscale = -(nmax as f32 + 0.1 * is as f32) / max;
+        let (mut sx, mut s2) = (0f32, 0f32);
+        for &v in x {
+            let q = lv(iscale, v);
+            let w = v * v;
+            sx += w * v * q as f32;
+            s2 += w * (q * q) as f32;
+        }
+        if s2 > 0.0 && sx * sx > best * s2 {
+            for (i, &v) in x.iter().enumerate() {
+                l[i] = (lv(iscale, v) + nmax) as i8;
+            }
+            scale = sx / s2;
+            best = scale * sx;
+        }
+    }
+    scale
+}
+
+/// f32 row(s) (a multiple of 256 values) -> Q6_K blocks (ggml quantize_row_q6_K_ref)
+pub fn quantize_q6_k(x: &[f32]) -> Vec<u8> {
+    assert!(x.len() % 256 == 0);
+    let mut out = Vec::with_capacity(x.len() / 256 * 210);
+    let mut l = [0i8; 256];
+    for xb in x.chunks_exact(256) {
+        let mut scales = [0f32; 16];
+        let (mut max_scale, mut max_abs) = (0f32, 0f32);
+        for ib in 0..16 {
+            let s = make_qx_quants(&xb[16 * ib..16 * ib + 16], 32, &mut l[16 * ib..16 * ib + 16]);
+            scales[ib] = s;
+            if s.abs() > max_abs {
+                max_abs = s.abs();
+                max_scale = s;
+            }
+        }
+        let mut blk = [0u8; 210];
+        if max_abs < 1e-15 {
+            out.extend_from_slice(&blk);
+            continue;
+        }
+        let iscale = -128.0 / max_scale;
+        let dh = f32_to_f16_bits(1.0 / iscale);
+        let d = f16_to_f32(dh);
+        let mut sc = [0i8; 16];
+        for ib in 0..16 {
+            sc[ib] = nearest_int(iscale * scales[ib]).min(127) as i8;
+        }
+        let mut lq = [0u8; 256];
+        for j in 0..16 {
+            let dj = d * sc[j] as f32;
+            if dj == 0.0 {
+                for ii in 0..16 {
+                    lq[16 * j + ii] = l[16 * j + ii] as u8;
+                }
+                continue;
+            }
+            for ii in 0..16 {
+                let q = nearest_int(xb[16 * j + ii] / dj).clamp(-32, 31);
+                lq[16 * j + ii] = (q + 32) as u8;
+            }
+        }
+        let (ql, rest) = blk.split_at_mut(128);
+        let (qh, rest) = rest.split_at_mut(64);
+        for (h, j) in (0..256).step_by(128).enumerate() {
+            for li in 0..32 {
+                let (q1, q2, q3, q4) = (lq[j + li], lq[j + li + 32], lq[j + li + 64], lq[j + li + 96]);
+                ql[h * 64 + li] = (q1 & 0xf) | ((q3 & 0xf) << 4);
+                ql[h * 64 + li + 32] = (q2 & 0xf) | ((q4 & 0xf) << 4);
+                qh[h * 32 + li] = (q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6);
+            }
+        }
+        for ib in 0..16 {
+            rest[ib] = sc[ib] as u8;
+        }
+        rest[16..18].copy_from_slice(&dh.to_le_bytes());
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+#[cfg(test)]
+mod qtest {
+    use super::*;
+    #[test]
+    fn q6k_roundtrip() {
+        let mut s = 12345u64;
+        let x: Vec<f32> = (0..1024).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.2 }).collect();
+        let q = quantize_q6_k(&x);
+        assert_eq!(q.len(), 4 * 210);
+        let mut y = vec![0f32; 1024];
+        dequant_row(GType::Q6_K, &q, &mut y);
+        let err: f32 = x.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / x.iter().map(|a| a * a).sum::<f32>();
+        assert!(err.sqrt() < 0.02, "relative rms error {}", err.sqrt());
+    }
+}

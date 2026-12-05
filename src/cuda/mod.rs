@@ -333,6 +333,50 @@ impl Device {
     }
 }
 
+/// page-locked host memory mapped into the GPUs' address space: kernels read / write it over PCIe (`dptr`), the CPU
+/// through `host`
+pub struct HostBuf {
+    pub host: *mut u8,
+    pub dptr: CUdeviceptr,
+    pub bytes: usize,
+}
+unsafe impl Send for HostBuf {}
+unsafe impl Sync for HostBuf {}
+
+impl HostBuf {
+    pub fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.host, self.bytes) }
+    }
+    pub fn slice_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.host, self.bytes) }
+    }
+}
+
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            if let Ok(c) = cuda() {
+                unsafe { (c.drv.cuMemFreeHost)(self.host as *mut c_void) };
+            }
+        }
+    }
+}
+
+impl Device {
+    pub fn alloc_host_mapped(&self, bytes: usize) -> Result<HostBuf, String> {
+        self.bind();
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // PORTABLE | DEVICEMAP
+        chk(drv(), unsafe { (drv().cuMemHostAlloc)(&mut p, bytes, 0x01 | 0x02) }, "cuMemHostAlloc")?;
+        let mut d: CUdeviceptr = 0;
+        if let Err(e) = chk(drv(), unsafe { (drv().cuMemHostGetDevicePointer_v2)(&mut d, p, 0) }, "cuMemHostGetDevicePointer") {
+            unsafe { (drv().cuMemFreeHost)(p) };
+            return Err(e);
+        }
+        Ok(HostBuf { host: p as *mut u8, dptr: d, bytes })
+    }
+}
+
 impl Drop for Buf {
     fn drop(&mut self) {
         if self.ptr != 0 {

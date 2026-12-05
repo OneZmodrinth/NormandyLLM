@@ -17,6 +17,8 @@ pub struct ServerCfg {
     pub port: u16,
     pub alias: String,
     pub model_path: String,
+    /// chat template / tool-call syntax of the model
+    pub family: chat::Family,
 }
 
 struct Shared {
@@ -248,8 +250,12 @@ fn body_json(req: &Req) -> Result<Json, (u16, String)> {
     Json::parse(t).map_err(|e| (400, format!("invalid JSON: {e}")))
 }
 
-fn chat_opts(b: &Json) -> ChatOpts {
+fn chat_opts(b: &Json, family: chat::Family) -> ChatOpts {
     let mut o = ChatOpts::default();
+    o.family = family;
+    if family == chat::Family::Qwen4 {
+        o.reasoning_effort = String::new(); // the template's default (high)
+    }
     let kw = b.get("chat_template_kwargs");
     if let Some(v) = kw.and_then(|k| k.get("enable_thinking")).and_then(|v| v.bool()) {
         o.enable_thinking = v;
@@ -298,7 +304,7 @@ fn handle(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u16, String)
         ("POST", "/apply-template") => {
             let b = body_json(req)?;
             let msgs = b.get("messages").and_then(|m| m.arr()).ok_or((400, "messages required".to_string()))?;
-            let (p, _) = chat::render(msgs, b.get("tools").and_then(|t| t.arr()), &chat_opts(&b)).map_err(|e| (400, e))?;
+            let (p, _) = chat::render(msgs, b.get("tools").and_then(|t| t.arr()), &chat_opts(&b, sh.cfg.family)).map_err(|e| (400, e))?;
             respond(s, 200, &obj(vec![("prompt", Json::s(&p))]).dump());
             Ok(())
         }
@@ -328,7 +334,7 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
     let b = body_json(req)?;
     let msgs = b.get("messages").and_then(|m| m.arr()).ok_or((400, "messages required".to_string()))?;
     let tools = b.get("tools").and_then(|t| t.arr());
-    let opts = chat_opts(&b);
+    let opts = chat_opts(&b, sh.cfg.family);
     let (prompt, images) = chat::render(msgs, tools, &opts).map_err(|e| (400, e))?;
     if !images.is_empty() && !sh.vision {
         return Err((400, "image input is not supported: this model is loaded without a vision encoder (start it with --mmproj)".into()));
@@ -360,7 +366,12 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
         obj(vec![("id", Json::s(&id)), ("object", Json::s("chat.completion.chunk")), ("created", Json::n(created)), ("model", Json::s(&model)),
                  ("choices", Json::Arr(vec![obj(vec![("index", Json::n(0.0)), ("delta", delta), ("finish_reason", finish)])]))])
     };
-    let mut sp = Splitter::new(opts.enable_thinking);
+    // Qwen4 with effort "off" pre-fills an empty think block (even when enable_thinking was not turned off)
+    let thinking = match opts.family {
+        chat::Family::Qwen4 => chat::qwen4_effort(&opts).map(|e| e != "off").unwrap_or(true),
+        _ => opts.enable_thinking,
+    };
+    let mut sp = Splitter::new(thinking);
     let mut det = Detok::new(samp.stop.clone());
     let tokr: *const crate::tokenizer::Tokenizer = &e.tok;
     let mut sse = if stream { Some(Sse::start(s)) } else { None };

@@ -67,6 +67,7 @@ api!(Driver {
     cuMemHostAlloc: fn(*mut *mut c_void, usize, c_uint) -> CUresult;
     cuMemHostRegister_v2: fn(*mut c_void, usize, c_uint) -> CUresult;
     cuMemHostGetDevicePointer_v2: fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult;
+    cuMemFreeHost: fn(*mut c_void) -> CUresult;
     cuMemcpyHtoD_v2: fn(CUdeviceptr, *const c_void, usize) -> CUresult;
     cuMemcpyDtoH_v2: fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
     cuMemcpyHtoDAsync_v2: fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult;

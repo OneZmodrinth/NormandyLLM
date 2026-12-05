@@ -1,0 +1,843 @@
+//! Qwen4 35B-A3B ("qwen4exp") on the `qwen35_gpu` engine: the Gated DeltaNet, gated attention, MoE, multi-GPU split,
+//! CPU experts, prompt cache and sampling are shared with Qwen3.5. What Qwen4 adds lives here:
+//!
+//! * hyper-connections: the residual is 4 streams [n][4][d]; every sublayer reads a learned mix of them and writes
+//!   back with a learned per-stream weight (kernels q4_hc_*); the final mix is the output norm
+//! * QSA: the attention layers read only the top 512 blocks of 4 cells (scored by an indexer on mean-pooled,
+//!   normed, rotated keys) plus the incomplete tail. Raw indexer keys go through a small position ring, pooled keys
+//!   stay for the whole context (f16, 64 B per token and layer). Up to 2051 cells everything is visible, so the
+//!   dense kernels run; beyond that q4_idx_score / q4_idx_topk pick the cells and attn_sel_* reads only those.
+//! * PLE (layer 1): 16 hashed n-gram rows of a 160M-row table (host, Q5_0) -> key / value on the GPU, a per-stream
+//!   gate and a dilated causal conv whose input rows live in a position ring.
+//!
+//! Rings are indexed by position, so a rollback (rejected drafts) needs no copy; checkpoints save the few rows
+//! below their position. Same math as `qwen4.rs` (the CPU reference, validated against llama.cpp).
+
+use super::{GpuModel, GpuState, Layer, Mixer, Scratch, DW, MAX_LOGITS, PS_SLOTS};
+use crate::cuda::{Arg, Buf, Device};
+use crate::gguf::Gguf;
+use crate::linalg::Weight;
+
+pub(super) struct HcW {
+    pub norm: Buf,
+    pub down: DW,
+    pub up: DW,
+    pub inject: bool,
+}
+
+pub(super) struct Qsa {
+    pub iq: DW,
+    pub ik: DW,
+    pub iq_norm: Buf,
+    pub ik_norm: Buf,
+}
+
+pub(super) struct PleW {
+    pub key: DW,
+    pub value: DW,
+    pub norm_key: Buf,
+    pub norm_query: Buf,
+    pub norm_conv: Buf,
+    pub conv: Buf,
+}
+
+pub(super) struct Q4L {
+    pub hc_attn: HcW,
+    pub hc_ffn: HcW,
+    pub qsa: Option<Qsa>,
+    pub ple: Option<PleW>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Dims {
+    pub hc: usize,
+    pub lr: usize,
+    pub ih: usize,
+    pub id: usize,
+    pub ntop: usize,
+    pub kp: usize,
+    pub ple_in: usize,
+    pub ple_k: usize,
+    pub ple_dil: usize,
+    pub ring: usize,
+}
+
+impl Dims {
+    /// most cells a token attends to: the top blocks + the tail
+    fn max_cells(&self) -> usize {
+        self.ntop * self.kp + self.kp - 1
+    }
+    fn ple_hist(&self) -> usize {
+        (self.ple_k.max(1) - 1) * self.ple_dil
+    }
+}
+
+pub(super) struct Q4M {
+    pub d: Dims,
+    /// KV cache rows on the GPU; positions beyond live in host-mapped segments of seg() rows
+    pub kv_vram: usize,
+    pub cfg: super::super::qwen4::Config,
+    pub head: HcW,
+    pub ple_table: Option<Weight>,
+    pub ple_layer: Option<usize>,
+}
+
+/// per-device scratch
+pub(super) struct Q4S {
+    rn: Buf,
+    xn: Buf,
+    lo: Buf,
+    act: Buf,
+    inj_a: Buf,
+    inj_f: Buf,
+    gate: Buf,
+    pkey: Buf,
+    pval: Buf,
+    pgated: Buf,
+    pemb: Buf,
+    ikr: Buf,
+    iq: Buf,
+    scores: Buf,
+    sstride: usize,
+    cells: Buf,
+    ncell: Buf,
+    apart: Buf,
+    aml: Buf,
+}
+
+/// host KV segment: cells per segment (NORMANDY_Q4_seg() for tests)
+fn seg() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("NORMANDY_Q4_seg()").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
+}
+
+/// per-sequence state
+pub(super) struct Q4St {
+    pub toks: Vec<u32>,
+    /// per attention layer: host segments (K, V) and their device-pointer tables
+    kv_host: Vec<Vec<(crate::cuda::HostBuf, crate::cuda::HostBuf)>>,
+    segk: Vec<Option<Buf>>,
+    segv: Vec<Option<Buf>>,
+    ple_ring: Option<Buf>,
+    idx_ring: Vec<Option<Buf>>,
+    pooled: Vec<Option<Buf>>,
+    ple_ps: Option<Buf>,
+    idx_ps: Vec<Option<Buf>>,
+}
+
+/// host copy of a checkpoint's Qwen4 parts
+pub(super) struct Q4Host {
+    toks: Vec<u32>,
+    ple: Option<Vec<u8>>,
+    idx: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl Q4Host {
+    pub fn bytes(&self) -> usize {
+        self.toks.len() * 4 + self.ple.as_ref().map_or(0, |v| v.len()) + self.idx.iter().flatten().map(|(a, b)| a.len() + b.len()).sum::<usize>()
+    }
+}
+
+/// attention token groups (partials buffer) and indexer scoring groups
+const SEL_TG: usize = 32;
+const SCORE_TG: usize = 8;
+
+pub(super) fn is_q4(g: &Gguf) -> bool {
+    g.str("general.architecture").map(|a| a.starts_with("qwen4")).unwrap_or(false)
+}
+
+/// GPU bytes of one attention layer's pooled indexer keys for a context of max_ctx tokens
+pub(super) fn pooled_bytes(g: &Gguf, max_ctx: usize) -> usize {
+    match super::super::qwen4::Config::from_gguf(g) {
+        Ok(c) if c.kpool > 0 => (max_ctx / c.kpool + 1) * c.idx_dim * 2,
+        _ => 0,
+    }
+}
+
+pub(super) fn dims(c: &super::super::qwen4::Config, chunk: usize) -> Dims {
+    let ple_dil = c.ple_ngram.max(1);
+    Dims {
+        hc: c.hc, lr: c.hc_lr, ih: c.idx_heads, id: c.idx_dim, ntop: if c.kpool > 0 { c.idx_topk / c.kpool } else { 0 }, kp: c.kpool,
+        ple_in: c.ple_heads() * c.ple_dim, ple_k: c.ple_kernel, ple_dil,
+        // rows behind the current chunk that are still read: the PLE conv history / the tail of the last block (+ drafts)
+        ring: chunk + (c.ple_kernel.max(1) - 1) * ple_dil + c.kpool + 16,
+    }
+}
+
+type Up<'a> = &'a dyn Fn(&Device, Weight) -> Result<DW, String>;
+type UpF<'a> = &'a dyn Fn(&Device, &str) -> Result<Buf, String>;
+
+/// NORMANDY_HC_Q6K=1: a BF16 matrix requantized to Q6_K at load (2.4x fewer bytes; measured cost on text: perplexity
+/// +0.9 %, KL 0.023 vs the file's BF16, so it is off by default)
+fn up_q6k(dev: &Device, g: &'static Gguf, w: Weight, up: Up) -> Result<DW, String> {
+    if w.ty != crate::quant::GType::BF16 || w.cols % 256 != 0 || std::env::var("NORMANDY_HC_Q6K").is_err() {
+        return up(dev, w);
+    }
+    let q = crate::quant::quantize_q6_k(&w.to_f32());
+    let t = crate::quant::GType::Q6_K;
+    let dw = DW { buf: dev.upload(&crate::cuda::repack(t, &q))?, ty: t, rows: w.rows, cols: w.cols };
+    g.release(w.data);
+    Ok(dw)
+}
+
+fn hcw(dev: &Device, g: &'static Gguf, pre: &str, inject: bool, up: Up, upf: UpF) -> Result<HcW, String> {
+    let w = |nm: String| g.tensor(&nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
+    Ok(HcW {
+        norm: upf(dev, &format!("{pre}_norm.weight"))?,
+        down: up_q6k(dev, g, w(format!("{pre}_down{}.weight", if inject { "_inject" } else { "" }))?, up)?,
+        up: up_q6k(dev, g, w(format!("{pre}_up.weight"))?, up)?,
+        inject,
+    })
+}
+
+pub(super) fn load_layer(dev: &Device, g: &'static Gguf, il: usize, recurrent: bool, up: Up, upf: UpF) -> Result<Q4L, String> {
+    let p = |s: &str| format!("blk.{il}.{s}");
+    let w = |nm: String| g.tensor(&nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
+    Ok(Q4L {
+        hc_attn: hcw(dev, g, &p("hc_attn"), true, up, upf)?,
+        hc_ffn: hcw(dev, g, &p("hc_ffn"), true, up, upf)?,
+        qsa: if recurrent || g.tensor(&p("indexer.k_proj.weight")).is_none() {
+            None
+        } else {
+            Some(Qsa {
+                iq: up(dev, w(p("indexer.q_proj.weight"))?)?,
+                ik: up(dev, w(p("indexer.k_proj.weight"))?)?,
+                iq_norm: upf(dev, &p("indexer.q_norm.weight"))?,
+                ik_norm: upf(dev, &p("indexer.k_norm.weight"))?,
+            })
+        },
+        ple: if g.tensor(&p("ple_key.weight")).is_some() && g.tensor("per_layer_token_embd.weight").is_some() {
+            Some(PleW {
+                key: up(dev, w(p("ple_key.weight"))?)?,
+                value: up(dev, w(p("ple_value.weight"))?)?,
+                norm_key: upf(dev, &p("ple_norm_key.weight"))?,
+                norm_query: upf(dev, &p("ple_norm_query.weight"))?,
+                norm_conv: upf(dev, &p("ple_norm_conv.weight"))?,
+                conv: upf(dev, &p("ple_conv1d.weight"))?,
+            })
+        } else {
+            None
+        },
+    })
+}
+
+/// the Delta mixer from Qwen4's merged tensors (qkv | z rows, beta | alpha rows)
+pub(super) fn delta_mixer(dev: &Device, g: &'static Gguf, il: usize, cfg: &super::super::qwen35::Config, up: Up, upf: UpF) -> Result<Mixer, String> {
+    let p = |s: &str| format!("blk.{il}.{s}");
+    let w = |nm: String| g.tensor(&nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
+    let qkvz = w(p("attn_qkv_gate.weight"))?;
+    let rb = qkvz.row_bytes();
+    let nqkv = cfg.conv_ch();
+    let ba = w(p("ssm_beta_alpha.weight"))?;
+    let rb2 = ba.row_bytes();
+    let vh = cfg.v_heads;
+    Ok(Mixer::Delta {
+        qkv: up(dev, Weight { rows: nqkv, data: &qkvz.data[..nqkv * rb], ..qkvz })?,
+        z: up(dev, Weight { rows: qkvz.rows - nqkv, data: &qkvz.data[nqkv * rb..], ..qkvz })?,
+        beta: up(dev, Weight { rows: vh, data: &ba.data[..vh * rb2], ..ba })?,
+        alpha: up(dev, Weight { rows: vh, data: &ba.data[vh * rb2..2 * vh * rb2], ..ba })?,
+        dt_bias: upf(dev, &p("ssm_dt.bias"))?,
+        a: upf(dev, &p("ssm_a"))?,
+        conv: upf(dev, &p("ssm_conv1d.weight"))?,
+        norm: upf(dev, &p("ssm_norm.weight"))?,
+        out: up(dev, w(p("ssm_out.weight"))?)?,
+    })
+}
+
+pub(super) fn load_model(g: &'static Gguf, dev0: &Device, chunk: usize, up: Up, upf: UpF, kv_vram: usize) -> Result<Q4M, String> {
+    let cfg = super::super::qwen4::Config::from_gguf(g)?;
+    let ple_table = g.tensor("per_layer_token_embd.weight").map(|t| Weight::from(g, t));
+    let ple_layer = if ple_table.is_some() { cfg.ple_layer } else { None };
+    // NORMANDY_Q4_KV_VRAM: fewer GPU rows (tests of the host part)
+    let kv_vram = std::env::var("NORMANDY_Q4_KV_VRAM").ok().and_then(|v| v.parse::<usize>().ok()).map_or(kv_vram, |x| x.min(kv_vram).max(4096));
+    Ok(Q4M { d: dims(&cfg, chunk), kv_vram, head: hcw(dev0, g, "output_hc", false, up, upf)?, ple_table, ple_layer, cfg })
+}
+
+pub(super) fn scratch(dev: &Device, m: &Q4M, c: &super::super::qwen35::Config, chunk: usize, max_ctx: usize) -> Result<Q4S, String> {
+    let d = &m.d;
+    let f = |n: usize| dev.alloc(n.max(1) * 4);
+    let rw = d.hc * c.n_embd;
+    let sstride = (max_ctx / d.kp.max(1) + 1).div_ceil(64) * 64;
+    let mc = d.max_cells();
+    let nsplit = mc.div_ceil(128).max(1);
+    Ok(Q4S {
+        rn: f(chunk * d.hc)?, xn: f(chunk * rw)?, lo: f(chunk * (d.lr + d.hc))?, act: f(chunk * d.lr)?, inj_a: f(chunk * d.hc)?, inj_f: f(chunk * d.hc)?,
+        gate: f(chunk * rw)?, pkey: f(chunk * rw)?, pval: f(chunk * c.n_embd)?, pgated: f(chunk * rw)?, pemb: f(chunk * d.ple_in)?,
+        ikr: f(chunk * d.id)?, iq: f(chunk * d.ih * d.id)?, scores: f(SCORE_TG * sstride)?, sstride, cells: f(chunk * mc)?, ncell: f(chunk)?,
+        apart: f(SEL_TG.max(MAX_LOGITS) * c.n_head * nsplit * c.head_dim)?, aml: f(SEL_TG.max(MAX_LOGITS) * c.n_head * nsplit * 2)?,
+    })
+}
+
+impl GpuModel {
+    fn q4d(&self) -> Dims {
+        self.q4.as_ref().unwrap().d
+    }
+
+    pub(super) fn new_state_q4(&self) -> Result<Q4St, String> {
+        let m = self.q4.as_ref().unwrap();
+        let (dm, c) = (m.d, &self.cfg);
+        let rw = dm.hc * c.n_embd;
+        let mut s = Q4St { toks: vec![], kv_host: vec![], segk: vec![], segv: vec![], ple_ring: None, idx_ring: vec![], pooled: vec![], ple_ps: None, idx_ps: vec![] };
+        let nseg = self.max_ctx.saturating_sub(m.kv_vram).div_ceil(seg()).max(1);
+        for (il, l) in self.layers.iter().enumerate() {
+            let dev = &self.devs[l.dev];
+            let q = l.q4.as_ref().unwrap();
+            if q.ple.is_some() {
+                s.ple_ring = Some(dev.alloc(dm.ring * rw * 4)?);
+                s.ple_ps = Some(dev.alloc(PS_SLOTS * dm.ple_hist().max(1) * rw * 4)?);
+            }
+            let qsa = q.qsa.is_some();
+            s.idx_ring.push(if qsa { Some(dev.alloc(dm.ring * dm.id * 4)?) } else { None });
+            s.pooled.push(if qsa { Some(dev.alloc((self.max_ctx / dm.kp + 1) * dm.id * 2)?) } else { None });
+            s.idx_ps.push(if qsa { Some(dev.alloc(PS_SLOTS * dm.kp.max(2) * dm.id * 4)?) } else { None });
+            let attn = matches!(l.mixer, Mixer::Attn { .. });
+            s.kv_host.push(vec![]);
+            s.segk.push(if attn { Some(dev.alloc(nseg * 8)?) } else { None });
+            s.segv.push(if attn { Some(dev.alloc(nseg * 8)?) } else { None });
+            let _ = il;
+        }
+        Ok(s)
+    }
+
+    /// PLE input rows of tokens [pos, pos + n) (host: hash + table rows), [n][heads * dim]
+    fn ple_emb(&self, toks: &[u32], pos: usize, n: usize) -> Vec<f32> {
+        let m = self.q4.as_ref().unwrap();
+        let (table, c) = (m.ple_table.as_ref().unwrap(), &m.cfg);
+        let pd = c.ple_dim;
+        let w = m.d.ple_in;
+        let mut out = vec![0f32; n * w];
+        for t in 0..n {
+            for (h, r) in c.ple_rows(toks, pos + t).into_iter().enumerate() {
+                table.row(r, &mut out[t * w + h * pd..t * w + (h + 1) * pd]);
+            }
+        }
+        out
+    }
+
+    /// hyper-connection mixer of the residual (scratch.x, n rows) -> `out` [n][d] (+ quantized into scratch.q8);
+    /// the stream weights of the combine go to `inj`
+    fn hc_mix(&mut self, dv: usize, w: &HcW, n: usize, out: u64, inj: u64, quant: bool) -> Result<(), String> {
+        let (d, eps) = (self.cfg.n_embd, self.cfg.eps);
+        let dm = self.q4d();
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let q = s.q4.as_ref().unwrap();
+        let (q6, bf) = (crate::quant::GType::Q6_K, crate::quant::GType::BF16);
+        let fmt = if w.down.ty == q6 && w.up.ty == q6 { Some("") } else if w.down.ty == bf && w.up.ty == bf { Some("_bf") } else { None };
+        if let (true, Some(fmt)) = (n <= 4 && dm.hc == 4 && dm.lr == 256 && d % 256 == 0 && std::env::var("NORMANDY_Q4_NOFUSE").is_err(), fmt) {
+            let nd = w.down.rows;
+            let dev = &mut self.devs[dv];
+            let smem = if fmt.is_empty() { (n * 4 * (d / 32) * 40) as u32 } else { 0 };
+            dev.launch(&format!("q4_hca{fmt}{n}"), nd.div_ceil(2) as u32, 256, smem, &[Arg::P(s.x.ptr), Arg::P(w.norm.ptr),
+                Arg::P(w.down.buf.ptr), Arg::I(nd as i32), Arg::I(d as i32), Arg::F(eps), Arg::F(1.0 / dm.hc as f32), Arg::P(q.lo.ptr), Arg::P(q.rn.ptr)])?;
+            return dev.launch(&format!("q4_hcb{fmt}{n}"), (d / 32) as u32, 256, 0, &[Arg::P(q.lo.ptr), Arg::I(nd as i32), Arg::P(w.up.buf.ptr),
+                Arg::P(s.x.ptr), Arg::P(w.norm.ptr), Arg::P(q.rn.ptr), Arg::I(d as i32), Arg::F(1.0 / dm.hc as f32),
+                Arg::P(if w.inject { inj } else { 0 }), Arg::P(out), Arg::P(if quant { s.q8.ptr } else { 0 })]);
+        }
+        self.devs[dv].launch("q4_hc_norm", (n * dm.hc) as u32, 256, 0, &[Arg::P(s.x.ptr), Arg::P(w.norm.ptr), Arg::P(q.xn.ptr), Arg::I(d as i32),
+            Arg::I(dm.hc as i32), Arg::F(eps)])?;
+        if w.down.ty != crate::quant::GType::BF16 {
+            self.quant(dv, q.xn.ptr, n, dm.hc * d)?;
+        }
+        self.mv(dv, &w.down, q.xn.ptr, n, q.lo.ptr)?;
+        self.devs[dv].launch("q4_hc_act", ((n * dm.lr) as u32).div_ceil(256), 256, 0, &[Arg::P(q.lo.ptr), Arg::P(q.act.ptr), Arg::P(inj),
+            Arg::I(n as i32), Arg::I(w.down.rows as i32), Arg::I(dm.lr as i32), Arg::I(dm.hc as i32), Arg::I(w.inject as i32)])?;
+        if w.up.ty != crate::quant::GType::BF16 {
+            self.quant(dv, q.act.ptr, n, dm.lr)?;
+        }
+        self.mv(dv, &w.up, q.act.ptr, n, q.gate.ptr)?;
+        self.devs[dv].launch("q4_hc_pre", ((n * d) as u32).div_ceil(256), 256, 0, &[Arg::P(q.xn.ptr), Arg::P(q.gate.ptr), Arg::P(out),
+            Arg::I(n as i32), Arg::I(d as i32), Arg::I(dm.hc as i32)])?;
+        if quant {
+            self.quant(dv, out, n, d)?;
+        }
+        Ok(())
+    }
+
+    fn hc_post(&mut self, dv: usize, n: usize, y: u64, inj: u64) -> Result<(), String> {
+        let (d, hc) = (self.cfg.n_embd, self.q4d().hc);
+        let x = self.scratch[dv].x.ptr;
+        self.devs[dv].launch("q4_hc_post", ((n * hc * d) as u32).div_ceil(256), 256, 0, &[Arg::P(x), Arg::P(y), Arg::P(inj), Arg::I(n as i32),
+            Arg::I(d as i32), Arg::I(hc as i32)])
+    }
+
+    fn ple(&mut self, dv: usize, p: &PleW, n: usize, pos: usize, toks: &[u32], ring: u64) -> Result<(), String> {
+        let (d, eps) = (self.cfg.n_embd, self.cfg.eps);
+        let dm = self.q4d();
+        let rw = dm.hc * d;
+        let emb = self.ple_emb(toks, pos, n);
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let q = s.q4.as_ref().unwrap();
+        self.devs[dv].write_f32(&q.pemb, &emb)?;
+        self.quant(dv, q.pemb.ptr, n, dm.ple_in)?;
+        self.mv(dv, &p.key, q.pemb.ptr, n, q.pkey.ptr)?;
+        self.mv(dv, &p.value, q.pemb.ptr, n, q.pval.ptr)?;
+        let dev = &mut self.devs[dv];
+        dev.launch("q4_ple_gate", (n * dm.hc) as u32, 256, 0, &[Arg::P(q.pkey.ptr), Arg::P(s.x.ptr), Arg::P(q.pval.ptr), Arg::P(p.norm_key.ptr),
+            Arg::P(p.norm_query.ptr), Arg::P(q.pgated.ptr), Arg::I(d as i32), Arg::I(dm.hc as i32), Arg::F(eps)])?;
+        dev.launch("q4_ple_norm_ring", (n * dm.hc) as u32, 256, 0, &[Arg::P(q.pgated.ptr), Arg::P(p.norm_conv.ptr), Arg::P(ring), Arg::I(pos as i32),
+            Arg::I(dm.ring as i32), Arg::I(d as i32), Arg::I(dm.hc as i32), Arg::F(eps)])?;
+        dev.launch("q4_ple_conv", ((n * rw) as u32).div_ceil(256), 256, 0, &[Arg::P(q.pgated.ptr), Arg::P(ring), Arg::P(p.conv.ptr), Arg::P(s.x.ptr),
+            Arg::I(pos as i32), Arg::I(n as i32), Arg::I(dm.ring as i32), Arg::I(rw as i32), Arg::I(dm.ple_k as i32), Arg::I(dm.ple_dil as i32)])
+    }
+
+    /// QSA indexer of an attention layer: raw keys -> ring, completed blocks -> pooled keys; when some token of the
+    /// chunk sees more than the top blocks, scores + top-k -> per-token cell lists (returns true: sparse attention)
+    fn qsa(&mut self, dv: usize, w: &Qsa, n: usize, pos: usize, ring: u64, pooled: u64) -> Result<bool, String> {
+        let c = self.cfg_clone();
+        let dm = self.q4d();
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let q = s.q4.as_ref().unwrap();
+        let (id, ih, kp) = (dm.id, dm.ih, dm.kp);
+        self.mv(dv, &w.ik, s.h.ptr, n, q.ikr.ptr)?;
+        let dev = &mut self.devs[dv];
+        dev.launch("q4_ring_store", ((n * id) as u32).div_ceil(256), 256, 0, &[Arg::P(q.ikr.ptr), Arg::P(ring), Arg::I(pos as i32), Arg::I(n as i32),
+            Arg::I(dm.ring as i32), Arg::I(id as i32)])?;
+        let (b0, b1) = (pos / kp, (pos + n) / kp);
+        if b1 > b0 {
+            dev.launch("q4_idx_pool", (b1 - b0) as u32, 128, 0, &[Arg::P(ring), Arg::P(w.ik_norm.ptr), Arg::P(pooled), Arg::I(b0 as i32),
+                Arg::I(dm.ring as i32), Arg::I(kp as i32), Arg::I(id as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps)])?;
+        }
+        // dense while the last token sees at most the top blocks
+        if (pos + n) / kp <= dm.ntop && std::env::var("NORMANDY_QSA_FORCE").is_err() {
+            return Ok(false);
+        }
+        self.mv(dv, &w.iq, s.h.ptr, n, q.iq.ptr)?;
+        let rp = (pos as i64 + self.rope_delta) as i32;
+        let dev = &mut self.devs[dv];
+        dev.launch("attn_prep_k", (n * ih) as u32, 128, 0, &[Arg::P(q.iq.ptr), Arg::P(w.iq_norm.ptr), Arg::I(ih as i32), Arg::I(id as i32), Arg::I(rp),
+            Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps), Arg::P(0), Arg::I(c.rope_sections[0]), Arg::I(c.rope_sections[1]),
+            Arg::I(c.rope_sections[2])])?;
+        let nvmax = (pos + n) / kp;
+        let mc = dm.max_cells();
+        let scale = 1.0 / (id as f32).sqrt();
+        for g0 in (0..n).step_by(SCORE_TG) {
+            let nt = SCORE_TG.min(n - g0);
+            dev.launch("q4_idx_score", (nvmax as u32).div_ceil(256).max(1), 256, 0, &[Arg::P(q.iq.ptr + (g0 * ih * id * 4) as u64), Arg::P(pooled),
+                Arg::P(q.scores.ptr), Arg::I(nt as i32), Arg::I((pos + g0) as i32), Arg::I(kp as i32), Arg::I(nvmax as i32), Arg::I(q.sstride as i32),
+                Arg::F(scale)])?;
+            dev.launch("q4_idx_topk", nt as u32, 1024, 0, &[Arg::P(q.scores.ptr), Arg::I(q.sstride as i32), Arg::I((pos + g0) as i32), Arg::I(kp as i32),
+                Arg::I(dm.ntop as i32), Arg::P(q.cells.ptr + (g0 * mc * 4) as u64), Arg::P(q.ncell.ptr + (g0 * 4) as u64), Arg::I(mc as i32)])?;
+        }
+        Ok(true)
+    }
+
+    fn kv_row(&self) -> usize {
+        self.cfg.n_head_kv * super::kv_row_bytes(self.kv_q8, self.cfg.head_dim)
+    }
+
+    /// host segment `sg` of attention layer il exists (allocated on first use, its device pointers in the tables)
+    fn ensure_seg(&mut self, il: usize, sg: usize, st: &mut GpuState) -> Result<(), String> {
+        let row = self.kv_row();
+        let dev = &self.devs[self.layers[il].dev];
+        let q = st.q4.as_mut().unwrap();
+        while q.kv_host[il].len() <= sg {
+            let i = q.kv_host[il].len();
+            let k = dev.alloc_host_mapped(seg() * row).map_err(|e| format!("KV cache in host memory: {e}"))?;
+            let v = dev.alloc_host_mapped(seg() * row).map_err(|e| format!("KV cache in host memory: {e}"))?;
+            dev.write_raw(q.segk[il].as_ref().unwrap().ptr + (i * 8) as u64, &k.dptr.to_le_bytes())?;
+            dev.write_raw(q.segv[il].as_ref().unwrap().ptr + (i * 8) as u64, &v.dptr.to_le_bytes())?;
+            q.kv_host[il].push((k, v));
+        }
+        Ok(())
+    }
+
+    /// K/V rows of n tokens (scratch k / v) -> cache rows pos.. (GPU rows, then host segments)
+    fn kv_store_q4(&mut self, dv: usize, il: usize, n: usize, pos: usize, st: &mut GpuState) -> Result<(), String> {
+        let (nkv, hd) = (self.cfg.n_head_kv, self.cfg.head_dim);
+        let row = self.kv_row();
+        let kvv = self.q4.as_ref().unwrap().kv_vram;
+        let (kc, vc) = st.kv[il].as_ref().map(|(a, b)| (a.ptr, b.ptr)).unwrap();
+        let (sk, sv) = (self.scratch[dv].k.ptr, self.scratch[dv].v.ptr);
+        let name = if self.kv_q8 { "kv_store_q8" } else { "kv_store_f16" };
+        let mut p = pos;
+        while p < pos + n {
+            let (end, kd, vd) = if p < kvv {
+                ((pos + n).min(kvv), kc + (p * row) as u64, vc + (p * row) as u64)
+            } else {
+                let h = p - kvv;
+                let sg = h / seg();
+                self.ensure_seg(il, sg, st)?;
+                let (k, v) = &st.q4.as_ref().unwrap().kv_host[il][sg];
+                ((pos + n).min(kvv + (sg + 1) * seg()), k.dptr + ((h % seg()) * row) as u64, v.dptr + ((h % seg()) * row) as u64)
+            };
+            let rows = (end - p) * nkv;
+            let off = ((p - pos) * nkv * hd * 4) as u64;
+            self.devs[dv].launch(name, (rows as u32).div_ceil(8), 256, 0, &[Arg::P(sk + off), Arg::P(sv + off), Arg::P(kd), Arg::P(vd), Arg::I(rows as i32)])?;
+            p = end;
+        }
+        Ok(())
+    }
+
+    /// cache rows [0, pos) of attention layer il -> host vectors (checkpoints)
+    pub(super) fn q4_kv_read(&self, st: &GpuState, il: usize, pos: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let row = self.kv_row();
+        let kvv = self.q4.as_ref().unwrap().kv_vram;
+        let dev = &self.devs[self.layers[il].dev];
+        let (k, v) = st.kv[il].as_ref().unwrap();
+        let nv = pos.min(kvv);
+        let mut hk = vec![0u8; pos * row];
+        let mut hv = vec![0u8; pos * row];
+        dev.read_raw(k.ptr, &mut hk[..nv * row])?;
+        dev.read_raw(v.ptr, &mut hv[..nv * row])?;
+        dev.sync()?;
+        let q = st.q4.as_ref().unwrap();
+        let mut p = nv;
+        while p < pos {
+            let h = p - kvv;
+            let (sg, o) = (h / seg(), h % seg());
+            let end = pos.min(kvv + (sg + 1) * seg());
+            let (ks, vs) = &q.kv_host[il][sg];
+            hk[p * row..end * row].copy_from_slice(&ks.slice()[o * row..(o + end - p) * row]);
+            hv[p * row..end * row].copy_from_slice(&vs.slice()[o * row..(o + end - p) * row]);
+            p = end;
+        }
+        Ok((hk, hv))
+    }
+
+    pub(super) fn q4_kv_write(&mut self, st: &mut GpuState, il: usize, hk: &[u8], hv: &[u8]) -> Result<(), String> {
+        let row = self.kv_row();
+        let kvv = self.q4.as_ref().unwrap().kv_vram;
+        let pos = hk.len() / row;
+        let nv = pos.min(kvv);
+        {
+            let dev = &self.devs[self.layers[il].dev];
+            let (k, v) = st.kv[il].as_ref().unwrap();
+            dev.write_raw(k.ptr, &hk[..nv * row])?;
+            dev.write_raw(v.ptr, &hv[..nv * row])?;
+        }
+        let mut p = nv;
+        while p < pos {
+            let h = p - kvv;
+            let (sg, o) = (h / seg(), h % seg());
+            self.ensure_seg(il, sg, st)?;
+            let end = pos.min(kvv + (sg + 1) * seg());
+            let (ks, vs) = &mut st.q4.as_mut().unwrap().kv_host[il][sg];
+            ks.slice_mut()[o * row..(o + end - p) * row].copy_from_slice(&hk[p * row..end * row]);
+            vs.slice_mut()[o * row..(o + end - p) * row].copy_from_slice(&hv[p * row..end * row]);
+            p = end;
+        }
+        Ok(())
+    }
+
+    /// attention over each token's selected cells -> s.o (gated)
+    fn attn_sparse(&mut self, dv: usize, n: usize, kc: u64, vc: u64, segt: (u64, u64)) -> Result<(), String> {
+        let c = self.cfg_clone();
+        let dm = self.q4d();
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let q = s.q4.as_ref().unwrap();
+        let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
+        let g = nh / nkv;
+        let mc = dm.max_cells();
+        let nsplit = mc.div_ceil(128).max(1);
+        let chunk = mc.div_ceil(nsplit).div_ceil(16) * 16;
+        let nsplit = mc.div_ceil(chunk);
+        let name = format!("attn_sel_{}_g{g}", if self.kv_q8 { "q8" } else { "f16" });
+        let kvv = self.q4.as_ref().unwrap().kv_vram;
+        let smem = ((8 * g * 256 + 16 * g) * 4) as u32;
+        let row = (nh * hd * 4) as u64;
+        for t0 in (0..n).step_by(SEL_TG) {
+            let nt = SEL_TG.min(n - t0);
+            let dev = &mut self.devs[dv];
+            dev.launch3(&name, (nkv as u32, nsplit as u32, nt as u32), 256, smem, &[Arg::P(s.q.ptr + t0 as u64 * row), Arg::P(kc), Arg::P(vc),
+                Arg::P(q.apart.ptr), Arg::P(q.aml.ptr), Arg::I(nh as i32), Arg::I(nkv as i32), Arg::I(chunk as i32), Arg::I(nsplit as i32),
+                Arg::F(1.0 / (hd as f32).sqrt()), Arg::P(q.cells.ptr + (t0 * mc * 4) as u64), Arg::P(q.ncell.ptr + (t0 * 4) as u64), Arg::I(mc as i32),
+                Arg::P(segt.0), Arg::P(segt.1), Arg::I(kvv as i32), Arg::I(seg() as i32)])?;
+            dev.launch("attn_comb", (nt * nh) as u32, 256, 0, &[Arg::P(q.apart.ptr), Arg::P(q.aml.ptr), Arg::P(s.gate.ptr + t0 as u64 * row),
+                Arg::P(s.o.ptr + t0 as u64 * row), Arg::I(nsplit as i32)])?;
+        }
+        Ok(())
+    }
+
+    fn dump_dev(&self, name: &str, dv: usize, ptr: u64, off: usize, len: usize) {
+        if std::env::var("NORMANDY_DUMP").is_err() {
+            return;
+        }
+        let mut v = vec![0u8; len * 4];
+        if self.devs[dv].read_raw(ptr + (off * 4) as u64, &mut v).is_ok() {
+            let f: Vec<f32> = v.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            super::super::deepseek41::dump(name, &f);
+        }
+    }
+
+    fn layer_q4(&mut self, il: usize, n: usize, st: &mut GpuState, snap: bool) -> Result<(), String> {
+        let l: *const Layer = &self.layers[il];
+        let l = unsafe { &*l };
+        let q = l.q4.as_ref().unwrap();
+        let dv = l.dev;
+        let pos = st.pos;
+        let d = self.cfg.n_embd;
+        let rw = self.q4d().hc * d;
+        let (sh, smix, sx) = (self.scratch[dv].h.ptr, self.scratch[dv].mix.ptr, self.scratch[dv].x.ptr);
+        let (inj_a, inj_f) = { let q = self.scratch[dv].q4.as_ref().unwrap(); (q.inj_a.ptr, q.inj_f.ptr) };
+        let last = (n - 1) * d;
+        if let Some(p) = &q.ple {
+            let q4s = st.q4.as_ref().unwrap();
+            let ring = q4s.ple_ring.as_ref().unwrap().ptr;
+            let toks: *const Vec<u32> = &q4s.toks;
+            self.ple(dv, p, n, pos, unsafe { &*toks }, ring)?;
+            self.dump_dev(&format!("ple_out-{il}"), dv, sx, (n - 1) * rw, rw);
+        }
+        self.hc_mix(dv, &q.hc_attn, n, sh, inj_a, true)?;
+        self.dump_dev(&format!("hc_mixed-{il}"), dv, sh, last, d);
+        match &l.mixer {
+            Mixer::Delta { .. } => {
+                let rec = (st.conv[il].as_ref().unwrap().ptr, st.ssm[il].as_ref().unwrap().ptr);
+                let snaps = if snap {
+                    (st.conv_snap[il].as_ref().map(|b| b.ptr).unwrap_or(0), st.ssm_snap[il].as_ref().map(|b| b.ptr).unwrap_or(0))
+                } else {
+                    (0, 0)
+                };
+                let sn = if snaps.0 != 0 { (n.saturating_sub(1)).min(self.max_draft) as i32 } else { 0 };
+                self.delta_block(dv, &l.mixer, n, rec, snaps, sn, true)?;
+                self.dump_dev(&format!("linear_attn_out-{il}"), dv, smix, last, d);
+            }
+            Mixer::Attn { .. } => {
+                let (kc, vc) = st.kv[il].as_ref().map(|(a, b)| (a.ptr, b.ptr)).unwrap();
+                self.attn_qkv_x(dv, &l.mixer, n, pos, kc, vc, false)?;
+                self.kv_store_q4(dv, il, n, pos, st)?;
+                let sparse = match &q.qsa {
+                    Some(w) => {
+                        let q4s = st.q4.as_ref().unwrap();
+                        let (ring, pooled) = (q4s.idx_ring[il].as_ref().unwrap().ptr, q4s.pooled[il].as_ref().unwrap().ptr);
+                        self.qsa(dv, w, n, pos, ring, pooled)?
+                    }
+                    None => false,
+                };
+                if sparse {
+                    let q4s = st.q4.as_ref().unwrap();
+                    let seg = (q4s.segk[il].as_ref().unwrap().ptr, q4s.segv[il].as_ref().unwrap().ptr);
+                    self.attn_sparse(dv, n, kc, vc, seg)?;
+                } else {
+                    self.attn_dense(dv, n, pos, kc, vc)?;
+                }
+                let so = self.scratch[dv].o.ptr;
+                self.dump_dev(&format!("attn_gated-{il}"), dv, so, (n - 1) * self.cfg.n_head * self.cfg.head_dim, self.cfg.n_head * self.cfg.head_dim);
+                self.attn_out(dv, &l.mixer, n)?;
+            }
+        }
+        self.hc_post(dv, n, smix, inj_a)?;
+        self.dump_dev(&format!("hc_combine-{il}"), dv, sx, (n - 1) * rw, rw);
+        self.hc_mix(dv, &q.hc_ffn, n, sh, inj_f, true)?;
+        self.dump_dev(&format!("hc_mixed-{il}"), dv, sh, last, d);
+        self.moe_ffn_x(l, n, false)?;
+        self.dump_dev(&format!("ffn_out-{il}"), dv, smix, last, d);
+        self.hc_post(dv, n, smix, inj_f)?;
+        self.dump_dev(&format!("l_last-{il}"), dv, sx, (n - 1) * rw, rw);
+        Ok(())
+    }
+
+    /// forward of n input rows (embeddings) at st.pos; tokens of the rows in self.cur_toks (PLE)
+    pub(super) fn forward_rows_q4(&mut self, st: &mut GpuState, x: Vec<f32>, pos3: Option<&[i32]>, n_logits: usize, snap: bool) -> Result<Vec<f32>, String> {
+        let c = self.cfg_clone();
+        let dm = self.q4d();
+        let d = c.n_embd;
+        let rw = dm.hc * d;
+        let n = x.len() / d;
+        super::super::deepseek41::dump_pos(st.pos + n - 1);
+        self.rope_delta = st.rope_delta;
+        self.use_pos3 = pos3.is_some();
+        if let Some(p3) = pos3 {
+            let pf: Vec<f32> = p3.iter().map(|&v| f32::from_bits(v as u32)).collect();
+            for dv in 0..self.devs.len() {
+                let b: *const Buf = &self.scratch[dv].pos3;
+                self.devs[dv].write_f32(unsafe { &*b }, &pf)?;
+            }
+        }
+        let image = self.q4.as_ref().unwrap().cfg.ple_image;
+        let mut toks = std::mem::take(&mut self.cur_toks);
+        toks.resize(n, image);
+        {
+            let q4s = st.q4.as_mut().unwrap();
+            q4s.toks.truncate(st.pos);
+            q4s.toks.resize(st.pos, 0);
+            q4s.toks.extend_from_slice(&toks);
+        }
+        let mut cur = self.layers[0].dev;
+        {
+            let (mx, xx) = (self.scratch[cur].mix.ptr, self.scratch[cur].x.ptr);
+            let b: *const Buf = &self.scratch[cur].mix;
+            self.devs[cur].write_f32(unsafe { &*b }, &x)?;
+            self.devs[cur].launch("q4_hc_init", ((n * rw) as u32).div_ceil(256), 256, 0, &[Arg::P(mx), Arg::P(xx), Arg::I(n as i32), Arg::I(d as i32),
+                Arg::I(dm.hc as i32)])?;
+        }
+        let mut res = vec![0f32; n * rw];
+        for il in 0..c.n_layer {
+            let ld = self.layers[il].dev;
+            if ld != cur {
+                self.devs[cur].read_f32(&self.scratch[cur].x, 0, &mut res)?;
+                let b: *const Buf = &self.scratch[ld].x;
+                self.devs[ld].write_f32(unsafe { &*b }, &res)?;
+                cur = ld;
+            }
+            let tl = crate::prof::enabled().then(std::time::Instant::now);
+            self.layer_q4(il, n, st, snap)?;
+            if let Some(t) = tl {
+                self.devs[ld].sync()?;
+                let l = &self.layers[il];
+                let cpu_exp = matches!(&l.ffn, super::Ffn::Moe { cpu: Some(_), .. });
+                let kind = match (&l.mixer, cpu_exp, n > 8) {
+                    (Mixer::Delta { .. }, false, false) => "decode: delta layer, experts on GPU",
+                    (Mixer::Delta { .. }, true, false) => "decode: delta layer, experts on CPU",
+                    (Mixer::Attn { .. }, false, false) => "decode: attn layer, experts on GPU",
+                    (Mixer::Attn { .. }, true, false) => "decode: attn layer, experts on CPU",
+                    (_, false, true) => "prefill: layer, experts on GPU",
+                    (_, true, true) => "prefill: layer, experts on CPU",
+                };
+                crate::prof::add(kind, t.elapsed().as_nanos() as u64);
+            }
+        }
+        self.use_pos3 = false;
+        if cur != 0 {
+            self.devs[cur].read_f32(&self.scratch[cur].x, 0, &mut res)?;
+            let b: *const Buf = &self.scratch[0].x;
+            self.devs[0].write_f32(unsafe { &*b }, &res)?;
+        }
+        // the final mixer is the output norm: all rows -> hn
+        let head: *const HcW = &self.q4.as_ref().unwrap().head;
+        let hn = self.hn.ptr;
+        let inj = self.scratch[0].q4.as_ref().unwrap().inj_a.ptr;
+        self.hc_mix(0, unsafe { &*head }, n, hn, inj, false)?;
+        self.dump_dev("result_norm", 0, hn, (n - 1) * d, d);
+        let th = crate::prof::enabled().then(std::time::Instant::now);
+        let mut logits = vec![];
+        if n_logits > 0 {
+            let row0 = hn + ((n - n_logits) * d * 4) as u64;
+            self.quant(0, row0, n_logits, d)?;
+            let (outw, lg) = (&self.output as *const DW, self.logits.ptr);
+            self.mv(0, unsafe { &*outw }, row0, n_logits, lg)?;
+            logits = vec![0f32; n_logits * c.n_vocab];
+            self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+        }
+        if let Some(t) = th {
+            crate::prof::add(if n > 8 { "prefill: head" } else { "decode: head + logits" }, t.elapsed().as_nanos() as u64);
+        }
+        st.pos += n;
+        Ok(logits)
+    }
+
+    // ------------------------------------------------------------------ checkpoints of the rings
+
+    /// copy ring rows of positions [p0, p1) to / from a contiguous buffer
+    fn ring_copy(dev: &Device, ring: u64, other: u64, row: usize, r: usize, p0: usize, p1: usize, to_other: bool) -> Result<(), String> {
+        for (j, p) in (p0..p1).enumerate() {
+            let a = ring + ((p % r) * row) as u64;
+            let b = other + (j * row) as u64;
+            if to_other { dev.copy(b, a, row)? } else { dev.copy(a, b, row)? }
+        }
+        Ok(())
+    }
+
+    pub(super) fn q4_save(&mut self, st: &GpuState, slot: usize) -> Result<(), String> {
+        let Some(q4s) = st.q4.as_ref() else { return Ok(()) };
+        let dm = self.q4d();
+        let rw = dm.hc * self.cfg.n_embd;
+        let pos = st.pos;
+        for (il, l) in self.layers.iter().enumerate() {
+            let dev = &self.devs[l.dev];
+            if let (Some(ring), Some(ps)) = (&q4s.idx_ring[il], &q4s.idx_ps[il]) {
+                let k = dm.kp.max(2);
+                let p0 = pos.saturating_sub(k);
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * k * dm.id * 4) as u64, dm.id * 4, dm.ring, p0, pos, true)?;
+            }
+            if l.q4.as_ref().unwrap().ple.is_some() {
+                let (ring, ps) = (q4s.ple_ring.as_ref().unwrap(), q4s.ple_ps.as_ref().unwrap());
+                let h = dm.ple_hist();
+                let p0 = pos.saturating_sub(h);
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * h * rw * 4) as u64, rw * 4, dm.ring, p0, pos, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn q4_restore(&mut self, st: &GpuState, slot: usize, pos: usize) -> Result<(), String> {
+        let Some(q4s) = st.q4.as_ref() else { return Ok(()) };
+        let dm = self.q4d();
+        let rw = dm.hc * self.cfg.n_embd;
+        for (il, l) in self.layers.iter().enumerate() {
+            let dev = &self.devs[l.dev];
+            if let (Some(ring), Some(ps)) = (&q4s.idx_ring[il], &q4s.idx_ps[il]) {
+                let k = dm.kp.max(2);
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * k * dm.id * 4) as u64, dm.id * 4, dm.ring, pos.saturating_sub(k), pos, false)?;
+            }
+            if l.q4.as_ref().unwrap().ple.is_some() {
+                let (ring, ps) = (q4s.ple_ring.as_ref().unwrap(), q4s.ple_ps.as_ref().unwrap());
+                let h = dm.ple_hist();
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * h * rw * 4) as u64, rw * 4, dm.ring, pos.saturating_sub(h), pos, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn q4_to_host(&self, st: &GpuState, slot: usize, pos: usize) -> Result<Option<Q4Host>, String> {
+        let Some(q4s) = st.q4.as_ref() else { return Ok(None) };
+        let dm = self.q4d();
+        let rw = dm.hc * self.cfg.n_embd;
+        let rd = |d: &Device, ptr: u64, n: usize| -> Result<Vec<u8>, String> {
+            let mut v = vec![0u8; n];
+            d.read_raw(ptr, &mut v)?;
+            Ok(v)
+        };
+        let mut h = Q4Host { toks: q4s.toks[..pos.min(q4s.toks.len())].to_vec(), ple: None, idx: vec![] };
+        for (il, l) in self.layers.iter().enumerate() {
+            let dev = &self.devs[l.dev];
+            h.idx.push(match (&q4s.idx_ps[il], &q4s.pooled[il]) {
+                (Some(ps), Some(pooled)) => {
+                    let k = dm.kp.max(2);
+                    Some((rd(dev, ps.ptr + (slot * k * dm.id * 4) as u64, k * dm.id * 4)?, rd(dev, pooled.ptr, pos / dm.kp * dm.id * 2)?))
+                }
+                _ => None,
+            });
+            if l.q4.as_ref().unwrap().ple.is_some() {
+                let hh = dm.ple_hist();
+                h.ple = Some(rd(dev, q4s.ple_ps.as_ref().unwrap().ptr + (slot * hh * rw * 4) as u64, hh * rw * 4)?);
+            }
+        }
+        Ok(Some(h))
+    }
+
+    pub(super) fn q4_from_host(&mut self, st: &mut GpuState, h: &Q4Host, pos: usize) -> Result<(), String> {
+        let Some(q4s) = st.q4.as_mut() else { return Ok(()) };
+        let dm = self.q4d();
+        let rw = dm.hc * self.cfg.n_embd;
+        q4s.toks = h.toks.clone();
+        for (il, l) in self.layers.iter().enumerate() {
+            let dev = &self.devs[l.dev];
+            if let (Some(ring), Some(pooled), Some((raw, pk))) = (&q4s.idx_ring[il], &q4s.pooled[il], &h.idx[il]) {
+                let k = dm.kp.max(2);
+                let row = dm.id * 4;
+                let p0 = pos.saturating_sub(k);
+                for (j, p) in (p0..pos).enumerate() {
+                    dev.write_raw(ring.ptr + ((p % dm.ring) * row) as u64, &raw[j * row..(j + 1) * row])?;
+                }
+                if !pk.is_empty() {
+                    dev.write_raw(pooled.ptr, pk)?;
+                }
+            }
+            if let (true, Some(ple)) = (l.q4.as_ref().unwrap().ple.is_some(), &h.ple) {
+                let ring = q4s.ple_ring.as_ref().unwrap();
+                let hh = dm.ple_hist();
+                let row = rw * 4;
+                let p0 = pos.saturating_sub(hh);
+                for (j, p) in (p0..pos).enumerate() {
+                    dev.write_raw(ring.ptr + ((p % dm.ring) * row) as u64, &ple[j * row..(j + 1) * row])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// kernel names with large shared memory (opted in at load)
+pub(super) fn big_smem() -> Vec<String> {
+    let mut v = vec![];
+    for q in ["q8", "f16"] {
+        for g in [2, 4, 8] {
+            v.push(format!("attn_sel_{q}_g{g}"));
+        }
+    }
+    v
+}

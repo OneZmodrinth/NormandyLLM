@@ -49,6 +49,8 @@ pub struct Config {
     pub ple_dim: usize,
     pub ple_kernel: usize,
     pub ple_eos: u32,
+    /// token id the n-gram hash uses for image rows
+    pub ple_image: u32,
     pub ple_mult: Vec<u64>,
     pub ple_off: Vec<u64>,
     pub ple_vocab: Vec<u64>,
@@ -105,6 +107,7 @@ impl Config {
             ple_dim: k("embedding_length_per_layer_input").unwrap_or(0) as usize,
             ple_kernel: k("ple.conv_kernel").unwrap_or(0) as usize,
             ple_eos: k("ple.eos_token_id").unwrap_or(0) as u32,
+            ple_image: k("ple.image_token_id").unwrap_or(0) as u32,
             ple_mult: arr_u64(g, &format!("{a}.ple.layer_multipliers")),
             ple_off: arr_u64(g, &format!("{a}.ple.head_offsets")),
             ple_vocab: arr_u64(g, &format!("{a}.ple.head_vocab_sizes")),
@@ -118,6 +121,33 @@ impl Config {
     }
     pub fn ple_heads(&self) -> usize {
         (self.ple_ngram.saturating_sub(1)) * self.ple_per_gram
+    }
+
+    /// PLE table rows of token i of `toks` (its n-grams with the tokens before it; EOS or the sequence start cuts
+    /// the context, the missing tokens count as EOS)
+    pub fn ple_rows(&self, toks: &[u32], i: usize) -> Vec<usize> {
+        let ng = self.ple_ngram;
+        let eos = self.ple_eos as i64;
+        let mut ctx = vec![0i64; ng];
+        ctx[0] = toks[i] as i64;
+        let mut cut = false;
+        for s in 1..ng {
+            let t = if cut || i < s { -1 } else { toks[i - s] as i64 };
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = if cut { eos } else { t };
+        }
+        let mut out = vec![0usize; self.ple_heads()];
+        for gram in 2..=ng {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(self.ple_mult[0]);
+            for j in 1..gram {
+                mixed ^= (ctx[j] as u64).wrapping_mul(self.ple_mult[j]);
+            }
+            for gi in 0..self.ple_per_gram {
+                let h = (gram - 2) * self.ple_per_gram + gi;
+                out[h] = (mixed % self.ple_vocab[h] + self.ple_off[h]) as usize;
+            }
+        }
+        out
     }
 }
 
@@ -330,33 +360,6 @@ impl Model {
         }
     }
 
-    /// PLE n-gram rows of token i (the sequence so far is in st.toks)
-    fn ple_rows(&self, toks: &[u32], i: usize) -> Vec<usize> {
-        let c = &self.cfg;
-        let ng = c.ple_ngram;
-        let eos = c.ple_eos as i64;
-        let mut ctx = vec![0i64; ng];
-        ctx[0] = toks[i] as i64;
-        let mut cut = false;
-        for s in 1..ng {
-            let t = if cut || i < s { -1 } else { toks[i - s] as i64 };
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = if cut { eos } else { t };
-        }
-        let mut out = vec![0usize; c.ple_heads()];
-        for gram in 2..=ng {
-            let mut mixed = (ctx[0] as u64).wrapping_mul(c.ple_mult[0]);
-            for j in 1..gram {
-                mixed ^= (ctx[j] as u64).wrapping_mul(c.ple_mult[j]);
-            }
-            for gi in 0..c.ple_per_gram {
-                let h = (gram - 2) * c.ple_per_gram + gi;
-                out[h] = (mixed % c.ple_vocab[h] + c.ple_off[h]) as usize;
-            }
-        }
-        out
-    }
-
     fn ple(&self, il: usize, st: &mut State, h: &mut [f32], n: usize) {
         let c = &self.cfg;
         let p = self.layers[il].ple.as_ref().unwrap();
@@ -366,7 +369,7 @@ impl Model {
         let t0 = st.toks.len() - n;
         let mut emb = vec![0f32; n * nh * pd];
         for t in 0..n {
-            for (hh, r) in self.ple_rows(&st.toks, t0 + t).into_iter().enumerate() {
+            for (hh, r) in c.ple_rows(&st.toks, t0 + t).into_iter().enumerate() {
                 table.row(r, &mut emb[(t * nh + hh) * pd..(t * nh + hh + 1) * pd]);
             }
         }

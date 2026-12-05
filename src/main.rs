@@ -299,6 +299,12 @@ fn q4(g: &'static Gguf, args: &[String]) {
     let n_new: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     let batch = args.iter().any(|a| a == "--batch");
     let tok = normandy::tokenizer::Tokenizer::from_gguf(g).unwrap();
+    if let Some(i) = args.iter().position(|a| a == "--eval") {
+        return q4_eval(g, &tok, &args[i + 1], args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(512), args.get(i + 3).map(|s| s.as_str()));
+    }
+    if args.iter().any(|a| a == "--gpu") {
+        return q4_gpu(g, &tok, &prompt, n_new);
+    }
     let t0 = std::time::Instant::now();
     let m = Model::load(g).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     eprintln!("[loaded in {:.2?}, {} layers]", t0.elapsed(), m.cfg.n_layer);
@@ -341,6 +347,117 @@ fn q4(g: &'static Gguf, args: &[String]) {
     println!();
     eprintln!("[prompt {} tok in {:.2?}, gen {} tok in {:.2?} = {:.2} t/s]", ids.len() - n_new, pp, n_new, t2.elapsed(),
               n_new as f64 / t2.elapsed().as_secs_f64().max(1e-9));
+}
+
+/// quality check: the first n tokens of a file one by one (decode path); perplexity, and with `cmp` (a file written by
+/// an earlier run, else written now) top-1 agreement and KL over the reference's top-32 tokens
+fn q4_eval(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, file: &str, n: usize, cmp: Option<&str>) {
+    use normandy::models::qwen35_gpu::GpuModel;
+    let mut m = GpuModel::load(g, n + 64).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    let mut st = m.new_state().unwrap();
+    let ids = tok.encode(&std::fs::read_to_string(file).unwrap(), true);
+    let n = n.min(ids.len() - 1);
+    let mut nll = 0f64;
+    let mut rows: Vec<Vec<(u32, f32)>> = vec![];
+    for i in 0..n {
+        let lg = m.forward(&mut st, &[ids[i]]).unwrap();
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lse = mx + lg.iter().map(|&v| (v - mx).exp()).sum::<f32>().ln();
+        nll -= (lg[ids[i + 1] as usize] - lse) as f64;
+        let mut o: Vec<usize> = (0..lg.len()).collect();
+        o.select_nth_unstable_by(31, |&a, &b| lg[b].total_cmp(&lg[a]));
+        o.truncate(32);
+        o.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+        rows.push(o.iter().map(|&j| (j as u32, lg[j] - lse)).collect());
+    }
+    println!("tokens {n}  ppl {:.4}", (nll / n as f64).exp());
+    let enc = |rows: &[Vec<(u32, f32)>]| rows.iter().map(|r| r.iter().map(|(a, b)| format!("{a}:{b}")).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n");
+    match cmp {
+        Some(p) if std::path::Path::new(p).exists() => {
+            let refr: Vec<Vec<(u32, f32)>> = std::fs::read_to_string(p).unwrap().lines().map(|l| l.split(' ').map(|kv| {
+                let (a, b) = kv.split_once(':').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            }).collect()).collect();
+            let k = refr.len().min(rows.len());
+            let mut agree = 0;
+            let mut kl = 0f64;
+            for i in 0..k {
+                agree += (refr[i][0].0 == rows[i][0].0) as usize;
+                let mine: std::collections::HashMap<u32, f32> = rows[i].iter().cloned().collect();
+                let floor = rows[i].last().unwrap().1;
+                for &(t, lp) in &refr[i] {
+                    let q = mine.get(&t).copied().unwrap_or(floor);
+                    kl += (lp.exp() * (lp - q)) as f64;
+                }
+            }
+            println!("vs {p}: top-1 agreement {:.2} %, KL(ref||this) {:.5} (top-32 approx)", 100.0 * agree as f64 / k as f64, kl / k as f64);
+        }
+        Some(p) => {
+            std::fs::write(p, enc(&rows)).unwrap();
+            println!("reference written to {p}");
+        }
+        None => {}
+    }
+}
+
+/// Qwen4 on the GPU engine: prompt in chunks, then greedy decoding (one token per step)
+fn q4_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, n_new: usize) {
+    use normandy::models::qwen35_gpu::GpuModel;
+    let ctx: usize = std::env::var("NORMANDY_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+    let t0 = std::time::Instant::now();
+    let mut m = GpuModel::load(g, ctx).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    let mut st = m.new_state().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    eprintln!("[loaded in {:.2?}, context {}]", t0.elapsed(), m.max_ctx);
+    let reps: usize = std::env::var("NORMANDY_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    for rep in 1..reps {
+        // warm-up / benchmark repetitions: same prompt + generation, fresh context
+        let ids0 = tok.encode(prompt, true);
+        if let Some(p) = std::env::var("NORMANDY_BENCH_PAUSE").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs(p));
+        }
+        m.reset(&mut st).unwrap();
+        let t = std::time::Instant::now();
+        let mut lg = m.forward(&mut st, &ids0).unwrap();
+        let pp = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..n_new {
+            let next = lg.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            lg = m.forward(&mut st, &[next]).unwrap();
+        }
+        eprintln!("[rep {rep}: prompt {:.0} t/s, gen {:.2} t/s]", ids0.len() as f64 / pp.as_secs_f64(), n_new as f64 / t.elapsed().as_secs_f64());
+    }
+    if reps > 1 {
+        m.reset(&mut st).unwrap();
+    }
+    let mut ids = tok.encode(prompt, true);
+    println!("tokens: {} {:?}", ids.len(), &ids[..ids.len().min(16)]);
+    let top = |x: &[f32]| {
+        let mut o: Vec<usize> = (0..x.len()).collect();
+        o.sort_by(|&a, &b| x[b].total_cmp(&x[a]));
+        o.truncate(5);
+        o.iter().map(|&i| format!("{i}:{:.4}", x[i])).collect::<Vec<_>>().join(" ")
+    };
+    let t1 = std::time::Instant::now();
+    let mut logits = m.forward(&mut st, &ids).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    let pp = t1.elapsed();
+    let n = logits.len();
+    let sum: f64 = logits.iter().map(|&v| v as f64).sum();
+    println!("pos {:3} tok {:6}  sum {sum:.4}  first [{:.4} {:.4} {:.4}] last [{:.4} {:.4} {:.4}]  top {}", ids.len() - 1, ids[ids.len() - 1],
+             logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], top(&logits));
+    let t2 = std::time::Instant::now();
+    for _ in 0..n_new {
+        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        ids.push(next);
+        print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        logits = m.forward(&mut st, &[next]).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    }
+    println!();
+    let np = ids.len() - n_new;
+    eprintln!("[prompt {np} tok in {:.2?} = {:.0} t/s, gen {n_new} tok in {:.2?} = {:.2} t/s]", pp, np as f64 / pp.as_secs_f64(), t2.elapsed(),
+              n_new as f64 / t2.elapsed().as_secs_f64().max(1e-9));
+    normandy::prof::report();
 }
 
 fn ds41(g: &'static Gguf, args: &[String]) {
@@ -878,7 +995,8 @@ fn serve_cmd(args: &[String]) {
     if alias.is_empty() {
         alias = Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
     }
-    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model };
+    let family = if g.str("general.architecture").unwrap_or("").starts_with("qwen4") { normandy::chat::Family::Qwen4 } else { normandy::chat::Family::Qwen35 };
+    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model, family };
     if let Err(e) = normandy::server::serve(engine, cfg) {
         eprintln!("[normandy] {e}");
         std::process::exit(1);
