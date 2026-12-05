@@ -3871,3 +3871,18 @@ extern "C" __global__ void __launch_bounds__(256) gemm_bf16_tc(const uint16_t* W
             }
         }
 }
+
+// Qwen4 MTP input rows (block per (token, stream)): out[t][s] = [RMSNorm(e_t) * we | RMSNorm(h_ts) * wh_s]  (2d values)
+extern "C" __global__ void q4_mtp_in(const float* e, const float* h, const float* we, const float* wh, float* out, int d, int hc, float eps) {
+    __shared__ float sh[32];
+    int r = blockIdx.x, t = r / hc, s = r % hc;
+    const float* er = e + (size_t)t * d;
+    const float* hr = h + (size_t)r * d;
+    float se = 0.f, sq = 0.f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) { se += er[i] * er[i]; sq += hr[i] * hr[i]; }
+    se = block_sum(se, sh);
+    sq = block_sum(sq, sh);
+    float a = rsqrtf(se / d + eps), b = rsqrtf(sq / d + eps);
+    float* o = out + (size_t)r * 2 * d;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) { o[i] = er[i] * a * we[i]; o[d + i] = hr[i] * b * wh[s * d + i]; }
+}

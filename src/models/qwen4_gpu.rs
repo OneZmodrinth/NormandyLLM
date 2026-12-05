@@ -13,7 +13,7 @@
 //! Rings are indexed by position, so a rollback (rejected drafts) needs no copy; checkpoints save the few rows
 //! below their position. Same math as `qwen4.rs` (the CPU reference, validated against llama.cpp).
 
-use super::{GpuModel, GpuState, Layer, Mixer, Scratch, DW, MAX_LOGITS, PS_SLOTS};
+use super::{Ffn, GpuModel, GpuState, Layer, Mixer, Scratch, DW, MAX_LOGITS, PS_SLOTS, WV};
 use crate::cuda::{Arg, Buf, Device};
 use crate::gguf::Gguf;
 use crate::linalg::Weight;
@@ -72,7 +72,22 @@ impl Dims {
     }
 }
 
+/// the MTP block of Qwen4 (separate GGUF next to the model): [enorm(emb(t+1)) | hnorm(h_s)] -> eh_proj per stream ->
+/// one full layer (hyper-connections, QSA attention, MoE) -> its own head mixer -> the model's LM head
+pub(super) struct Mtp4 {
+    pub il: usize,
+    pub eh: DW,
+    pub enorm: Buf,
+    pub hnorm: Buf,
+    pub head: HcW,
+    /// residual rows of the last trunk forward (rollback, catch-up), the MTP input h rows, the draft chain's residual
+    pub res_last: Buf,
+    pub mh: Buf,
+    pub mres: Buf,
+}
+
 pub(super) struct Q4M {
+    pub mtp: Option<Mtp4>,
     pub d: Dims,
     /// KV cache rows on the GPU; positions beyond live in host-mapped segments of seg() rows
     pub kv_vram: usize,
@@ -180,10 +195,10 @@ fn up_q6k(dev: &Device, g: &'static Gguf, w: Weight, up: Up) -> Result<DW, Strin
     Ok(dw)
 }
 
-fn hcw(dev: &Device, g: &'static Gguf, pre: &str, inject: bool, up: Up, upf: UpF) -> Result<HcW, String> {
+fn hcw(dev: &Device, g: &'static Gguf, pre: &str, inject: bool, up: Up) -> Result<HcW, String> {
     let w = |nm: String| g.tensor(&nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
     Ok(HcW {
-        norm: upf(dev, &format!("{pre}_norm.weight"))?,
+        norm: dev.upload_f32(&w(format!("{pre}_norm.weight"))?.to_f32())?,
         down: up_q6k(dev, g, w(format!("{pre}_down{}.weight", if inject { "_inject" } else { "" }))?, up)?,
         up: up_q6k(dev, g, w(format!("{pre}_up.weight"))?, up)?,
         inject,
@@ -194,8 +209,8 @@ pub(super) fn load_layer(dev: &Device, g: &'static Gguf, il: usize, recurrent: b
     let p = |s: &str| format!("blk.{il}.{s}");
     let w = |nm: String| g.tensor(&nm).map(|t| Weight::from(g, t)).ok_or_else(|| format!("missing tensor {nm}"));
     Ok(Q4L {
-        hc_attn: hcw(dev, g, &p("hc_attn"), true, up, upf)?,
-        hc_ffn: hcw(dev, g, &p("hc_ffn"), true, up, upf)?,
+        hc_attn: hcw(dev, g, &p("hc_attn"), true, up)?,
+        hc_ffn: hcw(dev, g, &p("hc_ffn"), true, up)?,
         qsa: if recurrent || g.tensor(&p("indexer.k_proj.weight")).is_none() {
             None
         } else {
@@ -250,7 +265,92 @@ pub(super) fn load_model(g: &'static Gguf, dev0: &Device, chunk: usize, up: Up, 
     let ple_layer = if ple_table.is_some() { cfg.ple_layer } else { None };
     // NORMANDY_Q4_KV_VRAM: fewer GPU rows (tests of the host part)
     let kv_vram = std::env::var("NORMANDY_Q4_KV_VRAM").ok().and_then(|v| v.parse::<usize>().ok()).map_or(kv_vram, |x| x.min(kv_vram).max(4096));
-    Ok(Q4M { d: dims(&cfg, chunk), kv_vram, head: hcw(dev0, g, "output_hc", false, up, upf)?, ple_table, ple_layer, cfg })
+    Ok(Q4M { mtp: None, d: dims(&cfg, chunk), kv_vram, head: hcw(dev0, g, "output_hc", false, up)?, ple_table, ple_layer, cfg })
+}
+
+/// the MTP GGUF of a Qwen4 model: NORMANDY_MTP=path, else an "mtp-*.gguf" next to the model (NORMANDY_NO_MTP=1: none)
+pub(super) fn find_mtp(g: &Gguf, n_layer: usize) -> Option<&'static Gguf> {
+    if std::env::var("NORMANDY_NO_MTP").is_ok() {
+        return None;
+    }
+    let cand: Vec<std::path::PathBuf> = match std::env::var("NORMANDY_MTP") {
+        Ok(p) => vec![p.into()],
+        Err(_) => {
+            let dir = g.path.parent()?;
+            let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|f| f.to_str()).map(|f| f.to_lowercase().starts_with("mtp-") && f.ends_with(".gguf")).unwrap_or(false))
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    for p in cand {
+        if let Ok(m) = Gguf::open(&p) {
+            if m.tensor(&format!("blk.{n_layer}.nextn.eh_proj.weight")).is_some() {
+                eprintln!("[normandy] MTP block: {}", p.display());
+                return Some(Box::leak(Box::new(m)));
+            }
+        }
+    }
+    None
+}
+
+/// device bytes of the MTP block (dense part, experts)
+pub(super) fn mtp_bytes(gm: &Gguf, il: usize) -> (usize, usize) {
+    let p = format!("blk.{il}.");
+    let (mut d, mut e) = (0, 0);
+    for t in gm.tensors.iter().filter(|t| t.name.starts_with(&p)) {
+        if t.name.ends_with("_exps.weight") { e += t.nbytes() } else { d += t.nbytes() }
+    }
+    (d + d / 50, e + e / 100)
+}
+
+/// the MTP layer (index n_layer, on device 0) and its extra weights
+pub(super) fn load_mtp(dev: &Device, gm: &'static Gguf, il: usize, exp_gpu: bool, up: Up, chunk: usize, rw: usize) -> Result<(Layer, Mtp4), String> {
+    let p = |s: &str| format!("blk.{il}.{s}");
+    let w = |nm: String| gm.tensor(&nm).map(|t| Weight::from(gm, t)).ok_or_else(|| format!("MTP: missing tensor {nm}"));
+    let f = |nm: String| -> Result<Buf, String> { dev.upload_f32(&w(nm)?.to_f32()) };
+    let (ge, ue, de) = (w(p("ffn_gate_exps.weight"))?, w(p("ffn_up_exps.weight"))?, w(p("ffn_down_exps.weight"))?);
+    let layer = Layer {
+        dev: 0,
+        attn_norm: dev.upload_f32(&[0.0])?,
+        post_norm: dev.upload_f32(&[0.0])?,
+        mixer: Mixer::Attn {
+            q: up(dev, w(p("attn_q.weight"))?)?, k: up(dev, w(p("attn_k.weight"))?)?, v: up(dev, w(p("attn_v.weight"))?)?,
+            q_norm: f(p("attn_q_norm.weight"))?, k_norm: f(p("attn_k_norm.weight"))?, o: up(dev, w(p("attn_output.weight"))?)?,
+        },
+        ffn: Ffn::Moe {
+            router: up(dev, w(p("ffn_gate_inp.weight"))?)?,
+            sh_inp: up(dev, w(p("ffn_gate_inp_shexp.weight"))?)?,
+            sh_gate: up(dev, w(p("ffn_gate_shexp.weight"))?)?,
+            sh_up: up(dev, w(p("ffn_up_shexp.weight"))?)?,
+            sh_down: up(dev, w(p("ffn_down_shexp.weight"))?)?,
+            gpu: if exp_gpu { Some((up(dev, ge)?, up(dev, ue)?, up(dev, de)?)) } else { None },
+            cpu: if exp_gpu { None } else { Some((ge, ue, de)) },
+        },
+        q4: Some(Q4L {
+            hc_attn: hcw(dev, gm, &p("hc_attn"), true, up)?,
+            hc_ffn: hcw(dev, gm, &p("hc_ffn"), true, up)?,
+            qsa: Some(Qsa {
+                iq: up(dev, w(p("indexer.q_proj.weight"))?)?,
+                ik: up(dev, w(p("indexer.k_proj.weight"))?)?,
+                iq_norm: f(p("indexer.q_norm.weight"))?,
+                ik_norm: f(p("indexer.k_norm.weight"))?,
+            }),
+            ple: None,
+        }),
+    };
+    let m = Mtp4 {
+        il,
+        eh: up(dev, w(p("nextn.eh_proj.weight"))?)?,
+        enorm: f(p("nextn.enorm.weight"))?,
+        hnorm: f(p("nextn.hnorm.weight"))?,
+        head: hcw(dev, gm, &p("nextn.hc_head"), false, up)?,
+        res_last: dev.alloc((chunk + 1) * rw * 4)?,
+        mh: dev.alloc((chunk + 1) * rw * 4)?,
+        mres: dev.alloc(rw * 4)?,
+    };
+    Ok((layer, m))
 }
 
 pub(super) fn scratch(dev: &Device, m: &Q4M, c: &super::super::qwen35::Config, chunk: usize, max_ctx: usize) -> Result<Q4S, String> {
@@ -385,12 +485,18 @@ impl GpuModel {
     /// QSA indexer of an attention layer: raw keys -> ring, completed blocks -> pooled keys; when some token of the
     /// chunk sees more than the top blocks, scores + top-k -> per-token cell lists (returns true: sparse attention)
     fn qsa(&mut self, dv: usize, w: &Qsa, n: usize, pos: usize, ring: u64, pooled: u64) -> Result<bool, String> {
+        self.qsa_keys(dv, w, n, pos, ring, pooled)?;
+        self.qsa_select(dv, w, n, pos, pooled)
+    }
+
+    /// raw indexer keys of n rows -> ring; blocks completed by them -> pooled keys
+    fn qsa_keys(&mut self, dv: usize, w: &Qsa, n: usize, pos: usize, ring: u64, pooled: u64) -> Result<(), String> {
         let c = self.cfg_clone();
         let dm = self.q4d();
         let s: *const Scratch = &self.scratch[dv];
         let s = unsafe { &*s };
         let q = s.q4.as_ref().unwrap();
-        let (id, ih, kp) = (dm.id, dm.ih, dm.kp);
+        let (id, kp) = (dm.id, dm.kp);
         self.mv(dv, &w.ik, s.h.ptr, n, q.ikr.ptr)?;
         let dev = &mut self.devs[dv];
         dev.launch("q4_ring_store", ((n * id) as u32).div_ceil(256), 256, 0, &[Arg::P(q.ikr.ptr), Arg::P(ring), Arg::I(pos as i32), Arg::I(n as i32),
@@ -400,6 +506,17 @@ impl GpuModel {
             dev.launch("q4_idx_pool", (b1 - b0) as u32, 128, 0, &[Arg::P(ring), Arg::P(w.ik_norm.ptr), Arg::P(pooled), Arg::I(b0 as i32),
                 Arg::I(dm.ring as i32), Arg::I(kp as i32), Arg::I(id as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps)])?;
         }
+        Ok(())
+    }
+
+    /// when some token of the chunk sees more than the top blocks: scores + top-k -> per-token cell lists (true)
+    fn qsa_select(&mut self, dv: usize, w: &Qsa, n: usize, pos: usize, pooled: u64) -> Result<bool, String> {
+        let c = self.cfg_clone();
+        let dm = self.q4d();
+        let s: *const Scratch = &self.scratch[dv];
+        let s = unsafe { &*s };
+        let q = s.q4.as_ref().unwrap();
+        let (id, ih, kp) = (dm.id, dm.ih, dm.kp);
         // dense while the last token sees at most the top blocks
         if (pos + n) / kp <= dm.ntop && std::env::var("NORMANDY_QSA_FORCE").is_err() {
             return Ok(false);
@@ -563,12 +680,11 @@ impl GpuModel {
         }
     }
 
-    fn layer_q4(&mut self, il: usize, n: usize, st: &mut GpuState, snap: bool) -> Result<(), String> {
+    fn layer_q4(&mut self, il: usize, n: usize, pos: usize, st: &mut GpuState, snap: bool) -> Result<(), String> {
         let l: *const Layer = &self.layers[il];
         let l = unsafe { &*l };
         let q = l.q4.as_ref().unwrap();
         let dv = l.dev;
-        let pos = st.pos;
         let d = self.cfg.n_embd;
         let rw = self.q4d().hc * d;
         let (sh, smix, sx) = (self.scratch[dv].h.ptr, self.scratch[dv].mix.ptr, self.scratch[dv].x.ptr);
@@ -674,7 +790,7 @@ impl GpuModel {
                 cur = ld;
             }
             let tl = crate::prof::enabled().then(std::time::Instant::now);
-            self.layer_q4(il, n, st, snap)?;
+            self.layer_q4(il, n, st.pos, st, snap)?;
             if let Some(t) = tl {
                 self.devs[ld].sync()?;
                 let l = &self.layers[il];
@@ -696,6 +812,10 @@ impl GpuModel {
             let b: *const Buf = &self.scratch[0].x;
             self.devs[0].write_f32(unsafe { &*b }, &res)?;
         }
+        if let Some(m) = self.q4.as_ref().unwrap().mtp.as_ref() {
+            let (dst, src) = (m.res_last.ptr, self.scratch[0].x.ptr);
+            self.devs[0].copy(dst, src, n * rw * 4)?;
+        }
         // the final mixer is the output norm: all rows -> hn
         let head: *const HcW = &self.q4.as_ref().unwrap().head;
         let hn = self.hn.ptr;
@@ -715,8 +835,151 @@ impl GpuModel {
         if let Some(t) = th {
             crate::prof::add(if n > 8 { "prefill: head" } else { "decode: head + logits" }, t.elapsed().as_nanos() as u64);
         }
+        if self.q4_has_mtp() && self.spec && st.h_last.is_some() {
+            self.mtp_catch_up_q4(st, &x, n)?;
+        }
         st.pos += n;
         Ok(logits)
+    }
+
+    // ------------------------------------------------------------------ MTP (speculative decoding)
+
+    pub(super) fn q4_has_mtp(&self) -> bool {
+        self.q4.as_ref().map_or(false, |q| q.mtp.is_some())
+    }
+
+    /// MTP residual rows on device 0 (scratch x) for k inputs: embeddings `e` (k x d, host) and h rows at `hrows`
+    fn mtp_input_q4(&mut self, e: &[f32], hrows: u64) -> Result<(), String> {
+        let (d, eps) = (self.cfg.n_embd, self.cfg.eps);
+        let hc = self.q4d().hc;
+        let k = e.len() / d;
+        let m: *const Mtp4 = self.q4.as_ref().unwrap().mtp.as_ref().unwrap();
+        let m = unsafe { &*m };
+        let me: *const Buf = &self.me;
+        self.devs[0].write_f32(unsafe { &*me }, e)?;
+        let (xn, x) = (self.scratch[0].q4.as_ref().unwrap().xn.ptr, self.scratch[0].x.ptr);
+        self.devs[0].launch("q4_mtp_in", (k * hc) as u32, 256, 0, &[Arg::P(self.me.ptr), Arg::P(hrows), Arg::P(m.enorm.ptr), Arg::P(m.hnorm.ptr),
+            Arg::P(xn), Arg::I(d as i32), Arg::I(hc as i32), Arg::F(eps)])?;
+        self.quant(0, xn, k * hc, 2 * d)?;
+        self.mv(0, &m.eh, xn, k * hc, x)
+    }
+
+    /// after a trunk forward of n rows (embeddings e): the MTP layer's cache (KV + indexer keys) for every row whose
+    /// next token is known; the last residual row stays pending (st.h_last)
+    fn mtp_catch_up_q4(&mut self, st: &mut GpuState, e: &[f32], n: usize) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let rw = self.q4d().hc * d;
+        let rowb = (rw * 4) as u64;
+        let (il, res, mh) = { let m = self.q4.as_ref().unwrap().mtp.as_ref().unwrap(); (m.il, m.res_last.ptr, m.mh.ptr) };
+        let hl = st.h_last.as_ref().unwrap().ptr;
+        let (mut r0, e0) = (0u64, if st.h_pending { 0 } else { 1 });
+        if st.h_pending {
+            self.devs[0].copy(mh, hl, rw * 4)?;
+            r0 = 1;
+        }
+        if n > 1 {
+            self.devs[0].copy(mh + r0 * rowb, res, (n - 1) * rw * 4)?;
+        }
+        self.devs[0].copy(hl, res + (n as u64 - 1) * rowb, rw * 4)?;
+        st.h_pending = true;
+        let np = n - e0;
+        let sub = (self.chunk / 2).max(1);
+        let l: *const Layer = &self.layers[il];
+        let l = unsafe { &*l };
+        let q = l.q4.as_ref().unwrap();
+        for c0 in (0..np).step_by(sub) {
+            let k = (np - c0).min(sub);
+            self.mtp_input_q4(&e[(e0 + c0) * d..(e0 + c0 + k) * d], mh + c0 as u64 * rowb)?;
+            let (sh, inj) = (self.scratch[0].h.ptr, self.scratch[0].q4.as_ref().unwrap().inj_a.ptr);
+            self.hc_mix(0, &q.hc_attn, k, sh, inj, true)?;
+            let pos = st.mtp_pos;
+            let (kc, vc) = st.kv[il].as_ref().map(|(a, b)| (a.ptr, b.ptr)).unwrap();
+            self.attn_qkv_x(0, &l.mixer, k, pos, kc, vc, false)?;
+            self.kv_store_q4(0, il, k, pos, st)?;
+            if let Some(w) = &q.qsa {
+                let q4s = st.q4.as_ref().unwrap();
+                let (ring, pooled) = (q4s.idx_ring[il].as_ref().unwrap().ptr, q4s.pooled[il].as_ref().unwrap().ptr);
+                self.qsa_keys(0, w, k, pos, ring, pooled)?;
+            }
+            st.mtp_pos += k;
+        }
+        Ok(())
+    }
+
+    /// up to k drafts after `next`: the MTP layer on (pending h, next), then on its own residual and the previous
+    /// draft; stops when a draft's probability falls below pmin. Only the first MTP cache entry (made from the true
+    /// residual) is kept, the catch-up of the verify pass rewrites the others.
+    pub(super) fn mtp_draft_chain_q4(&mut self, st: &mut GpuState, next: u32, k: usize, pmin: f32) -> Result<Vec<u32>, String> {
+        let d = self.cfg.n_embd;
+        let rw = self.q4d().hc * d;
+        let m0 = st.mtp_pos;
+        let k = k.min(self.max_draft);
+        let (il, mres) = { let m = self.q4.as_ref().unwrap().mtp.as_ref().unwrap(); (m.il, m.mres.ptr) };
+        let hl = st.h_last.as_ref().unwrap().ptr;
+        let mut drafts = vec![];
+        let mut tok = next;
+        let mut e = vec![0f32; d];
+        for i in 0..k {
+            self.embd.row(tok as usize, &mut e);
+            self.mtp_input_q4(&e, if i == 0 { hl } else { mres })?;
+            let pos = st.mtp_pos;
+            self.layer_q4(il, 1, pos, st, false)?;
+            st.mtp_pos += 1;
+            let x0 = self.scratch[0].x.ptr;
+            if i + 1 < k {
+                self.devs[0].copy(mres, x0, rw * 4)?;
+            }
+            let head: *const HcW = &self.q4.as_ref().unwrap().mtp.as_ref().unwrap().head;
+            let (h0, inj) = (self.scratch[0].h.ptr, self.scratch[0].q4.as_ref().unwrap().inj_a.ptr);
+            self.hc_mix(0, unsafe { &*head }, 1, h0, inj, true)?;
+            let (best, p) = self.top1_head(h0)?;
+            if i > 0 && p < pmin {
+                break;
+            }
+            drafts.push(best);
+            tok = best;
+            if i + 1 < k && p < pmin {
+                break;
+            }
+        }
+        st.mtp_pos = m0 + 1;
+        st.h_pending = false;
+        Ok(drafts)
+    }
+
+    /// argmax token and its probability of the LM head on one normalized row (already quantized in scratch q8)
+    fn top1_head(&mut self, h0: u64) -> Result<(u32, f32), String> {
+        match self.draft_vocab {
+            Some((k, st)) => {
+                let o = WV { ptr: self.output.buf.ptr, ty: self.output.ty, rows: k, cols: self.output.cols };
+                let rb = (o.cols / o.ty.block_elems() * crate::cuda::padded_block_bytes(o.ty)) as u64;
+                let lg = self.logits.ptr;
+                self.mv_v(0, o, h0, 1, lg)?;
+                let tail = self.cfg.n_vocab - st;
+                self.mv_v(0, WV { ptr: o.ptr + st as u64 * rb, rows: tail, ..o }, h0, 1, lg + (k * 4) as u64)?;
+                let mut logits = vec![0f32; k + tail];
+                self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+                let (b, p) = super::top1_prob(&logits);
+                Ok((if (b as usize) < k { b } else { (st + b as usize - k) as u32 }, p))
+            }
+            None => {
+                let (outw, lg) = (&self.output as *const DW, self.logits.ptr);
+                self.mv(0, unsafe { &*outw }, h0, 1, lg)?;
+                let mut logits = vec![0f32; self.cfg.n_vocab];
+                self.devs[0].read_f32(&self.logits, 0, &mut logits)?;
+                Ok(super::top1_prob(&logits))
+            }
+        }
+    }
+
+    /// rollback of the MTP state after a verify pass of n tokens of which `keep` were right
+    pub(super) fn mtp_rollback_q4(&mut self, st: &mut GpuState, keep: usize, n: usize) -> Result<(), String> {
+        let rw = self.q4d().hc * self.cfg.n_embd;
+        st.mtp_pos -= n - keep;
+        let res = self.q4.as_ref().unwrap().mtp.as_ref().unwrap().res_last.ptr;
+        self.devs[0].copy(st.h_last.as_ref().unwrap().ptr, res + ((keep - 1) * rw * 4) as u64, rw * 4)?;
+        st.h_pending = true;
+        Ok(())
     }
 
     // ------------------------------------------------------------------ checkpoints of the rings

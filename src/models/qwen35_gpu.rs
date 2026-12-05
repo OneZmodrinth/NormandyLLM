@@ -323,6 +323,13 @@ impl GpuModel {
         if has_mtp {
             budget[0] -= wb(blk_bytes(cfg.n_layer)) as isize;
         }
+        // Qwen4: MTP block from its own GGUF on device 0 (experts too: a draft step should not wait for the CPU)
+        let q4_mtp = if is_q4 { q4::find_mtp(g, cfg.n_layer) } else { None };
+        let q4_mtp_exp_gpu = std::env::var("NORMANDY_MTP_EXPERTS_CPU").is_err();
+        if let Some(gm) = q4_mtp {
+            let (dn, ex) = q4::mtp_bytes(gm, cfg.n_layer);
+            budget[0] -= (dn + if q4_mtp_exp_gpu { ex } else { 0 } + pooled + state_per_layer / 4) as isize;
+        }
         // weights + recurrent state per layer (the KV cache is sized afterwards from what is left)
         let mut need: Vec<usize> = (0..cfg.n_layer).map(|il| wb(blk_bytes(il)) + if cfg.is_recurrent(il) { state_per_layer } else { pooled }).collect();
         let total: usize = need.iter().sum();
@@ -376,7 +383,7 @@ impl GpuModel {
             let cpu_only = std::env::var("NORMANDY_MOE_CPU").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let kv_l = |il: usize| if cfg.is_recurrent(il) { 0 } else { kv_per_tok * min_ctx };
             let mut used: Vec<isize> = vec![64 << 20; devs.len()];
-            if has_mtp {
+            if has_mtp || q4_mtp.is_some() {
                 used[0] += (kv_per_tok * min_ctx) as isize;
             }
             // two GPUs: try every split point (layers [0, k) on GPU 0); dense parts + KV first, then experts into the
@@ -605,7 +612,13 @@ impl GpuModel {
         } else {
             None
         };
-        let q4m = if is_q4 { Some(q4::load_model(g, &devs[0], chunk, &up, &upf, kv_vram)?) } else { None };
+        let mut q4m = if is_q4 { Some(q4::load_model(g, &devs[0], chunk, &up, &upf, kv_vram)?) } else { None };
+        if let (Some(gm), Some(m)) = (q4_mtp, q4m.as_mut()) {
+            let rw = m.d.hc * cfg.n_embd;
+            let (layer, mtp) = q4::load_mtp(&devs[0], gm, cfg.n_layer, q4_mtp_exp_gpu, &up, chunk, rw)?;
+            layers.push(layer);
+            m.mtp = Some(mtp);
+        }
         let c = chunk;
         let ff = cfg.n_ff.max(cfg.n_ff_shexp);
         let maxcols = ff.max(cfg.conv_ch()).max(2 * cfg.n_embd);
@@ -679,7 +692,7 @@ impl GpuModel {
     }
 
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some() && self.spec
+        (self.mtp.is_some() || self.q4_has_mtp()) && self.spec
     }
 
     pub fn new_state(&self) -> Result<GpuState, String> {
@@ -691,9 +704,9 @@ impl GpuModel {
             st.q4 = Some(self.new_state_q4()?);
         }
         let kvb = self.q4.as_ref().map_or(self.max_ctx, |m| m.kv_vram) * c.n_head_kv * kv_row_bytes(self.kv_q8, c.head_dim);
-        for (il, l) in self.layers.iter().enumerate() {
+        for l in self.layers.iter() {
             let d = &self.devs[l.dev];
-            if c.is_recurrent(il) {
+            if matches!(l.mixer, Mixer::Delta { .. }) {
                 let cb = (c.d_conv - 1) * c.conv_ch() * 4;
                 let sb = c.v_heads * c.k_dim * c.v_dim() * 4;
                 let (b1, b2) = (d.alloc(cb)?, d.alloc(sb)?);
@@ -701,7 +714,7 @@ impl GpuModel {
                 d.zero(&b2)?;
                 st.conv.push(Some(b1));
                 st.ssm.push(Some(b2));
-                let spec = self.mtp.is_some();
+                let spec = self.mtp.is_some() || self.q4_has_mtp();
                 st.conv_snap.push(if spec { Some(d.alloc(cb * self.max_draft)?) } else { None });
                 st.ssm_snap.push(if spec { Some(d.alloc(sb * self.max_draft)?) } else { None });
                 st.conv_ps.push(Some(d.alloc(cb * PS_SLOTS)?));
@@ -721,6 +734,12 @@ impl GpuModel {
             st.mtp_kv = Some((self.devs[0].alloc(kvb)?, self.devs[0].alloc(kvb)?));
             st.h_last = Some(self.devs[0].alloc(c.n_embd * 4)?);
             st.h_last_ps = Some(self.devs[0].alloc(c.n_embd * 4 * PS_SLOTS)?);
+        }
+        if self.q4_has_mtp() {
+            // Qwen4: the pending row is a whole hyper-connection residual
+            let rw = c.n_embd * self.q4.as_ref().unwrap().d.hc;
+            st.h_last = Some(self.devs[0].alloc(rw * 4)?);
+            st.h_last_ps = Some(self.devs[0].alloc(rw * 4 * PS_SLOTS)?);
         }
         for d in &self.devs {
             d.sync()?;
@@ -1278,6 +1297,9 @@ impl GpuModel {
             }
         }
         st.pos -= n - keep;
+        if self.q4_has_mtp() {
+            self.mtp_rollback_q4(st, keep, n)?;
+        }
         if self.mtp.is_some() {
             st.mtp_pos -= n - keep;
             let d = self.cfg.n_embd;
@@ -1295,6 +1317,9 @@ impl GpuModel {
     /// hidden state and the previous draft, ... Stops early when the draft's probability drops below `pmin`.
     /// Only the first MTP KV entry (made from the true hidden state) is kept; catch-up rewrites the others.
     pub fn mtp_draft_chain(&mut self, st: &mut GpuState, next: u32, k: usize, pmin: f32) -> Result<Vec<u32>, String> {
+        if self.q4_has_mtp() {
+            return self.mtp_draft_chain_q4(st, next, k, pmin);
+        }
         let d = self.cfg.n_embd;
         let m0 = st.mtp_pos;
         let mut drafts = vec![];
