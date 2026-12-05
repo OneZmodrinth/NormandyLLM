@@ -25,11 +25,12 @@ On its first target model it decodes **1.3–1.8x faster than llama.cpp** on the
 - **Mixture of experts beyond VRAM.** Experts that do not fit on the GPUs run on the CPU (AVX2) from host memory; for
   models far larger than RAM a tiered **expert store** (RAM LRU over `O_DIRECT` reads, every disk copy of a shard used
   in parallel, router-based prefetch one layer ahead, routing profiles for pruning) streams them from NVMe.
-- **Long context.** Recurrent-state checkpoints and a host-RAM prompt cache; sparse attention with compressed KV for
-  DeepSeek-V4-style models (the 1M-token state is allocated up front, ~3 GB).
-- **Vision.** Qwen3-VL ViT on the GPU (BF16 tensor-core GEMMs, tensor-core attention, 2D RoPE), PNG/JPEG decoding,
+- **Long context.** Recurrent-state checkpoints and a host-RAM prompt cache. Qwen4's sparse attention (QSA: each token
+  reads its top 512 blocks of 4 cells, chosen by an indexer) with a KV cache that continues in host memory beyond what
+  fits on the GPUs, so a 1M-token context works on consumer cards.
+- **Vision.** Qwen3-VL / Qwen4 ViT on the GPU (BF16 tensor-core GEMMs, tensor-core attention, 2D RoPE), PNG/JPEG decoding,
   Pillow-compatible resizing.
-- **Chat formats** re-implemented in Rust (Qwen3.5, DeepSeek-V4.1 with DSML tool calls); tool calls come back as OpenAI
+- **Chat formats** re-implemented in Rust (Qwen3.5, Qwen4 with its effort levels, DeepSeek-V4.1 with DSML tool calls); tool calls come back as OpenAI
   `tool_calls`, thinking as `reasoning_content`.
 - **Runtime LoRA** adapters from GGUF (`--lora` / `NORMANDY_LORA`), e.g. an abliteration edit applied in f32 on top of
   a low-bit quant instead of being rounded away.
@@ -38,16 +39,16 @@ On its first target model it decodes **1.3–1.8x faster than llama.cpp** on the
 
 | Architecture | Status | Notes |
 |---|---|---|
-| `qwen35` (Qwen3.5 dense, e.g. 27B) | **production** | Gated DeltaNet + gated attention, MTP, IQ1–IQ4 / K-quants, vision |
-| `qwen35moe` (Qwen3.5 MoE) | **production** | GPU routing + sorted expert matvecs, CPU experts in host RAM |
-| `deepseek41` (DeepSeek-V4.1 Flash, 284B MoE) | experimental | CPU reference validated op by op against the llama.cpp branch; GPU path for dense / attention / indexer; experts from the NVMe expert store |
-| `qwen4exp` (Qwen4 35B-A3B) | in progress | hybrid DeltaNet + sparse attention, low-rank hyper-connections, hashed per-layer embeddings |
+| `qwen35` (Qwen3.5 dense architecture; tested with Qwen3.8 27B) | **production** | Gated DeltaNet + gated attention, MTP, IQ1–IQ4 / K-quants, vision |
+| `qwen35moe` (tested with Qwen3.6 35B-A3B) | **production** | GPU routing + sorted expert matvecs, CPU experts in host RAM |
+| `qwen4exp` (Qwen4 35B-A3B) | **production** | hybrid DeltaNet + QSA sparse attention, low-rank hyper-connections, hashed per-layer n-gram embeddings; validated layer by layer against llama.cpp b13000; MTP drafts from the separate `mtp-*.gguf`, vision, 1M context |
+| `deepseek41` (DeepSeek-V4.1 Flash, 284B MoE) | untested, likely not working | CPU reference written op by op against the llama.cpp branch; GPU path for dense / attention / indexer; experts from the NVMe expert store – never run end to end on a complete model |
 
 `normandy check model.gguf` tells whether a file can run (exit code 0).
 
 ## Numbers
 
-RTX 3060 12 GB + RTX 3060 Ti 8 GB, Qwen3.5 27B (`qwen35`), q8 KV cache, MTP speculative decoding in both, greedy,
+RTX 3060 12 GB + RTX 3060 Ti 8 GB, Qwen3.8 27B (`qwen35`), q8 KV cache, MTP speculative decoding in both, greedy,
 identical requests:
 
 | | llama.cpp | Normandy |
@@ -96,7 +97,7 @@ src/
   main.rs             CLI: serve, run, check, benchmarks and verification commands
   server.rs           HTTP/1.1 server (std::net), OpenAI + llama-server endpoints, SSE streaming
   engine.rs           request scheduling, prompt cache, sampling, speculative decoding loop
-  chat.rs             chat templates and tool-call parsing (Qwen3.5, DeepSeek-V4.1 / DSML)
+  chat.rs             chat templates and tool-call parsing (Qwen3.5, Qwen4, DeepSeek-V4.1 / DSML)
   tokenizer.rs        BPE tokenizer with the llama.cpp pre-tokenizers it needs
   gguf.rs             GGUF reader: mmap, split files, replicas on several disks
   quant/              block formats, dequantization, lookup tables
@@ -110,6 +111,8 @@ src/
   models/
     qwen35.rs         Qwen3.5 CPU model
     qwen35_gpu.rs     Qwen3.5 (dense + MoE) GPU model, MTP drafts, multi-GPU split
+    qwen4.rs          Qwen4 CPU reference
+    qwen4_gpu.rs      Qwen4 on the GPU engine: hyper-connections, QSA, PLE, hybrid KV cache, MTP
     vision.rs         Qwen3-VL vision encoder
     deepseek41.rs     DeepSeek-V4.1 CPU reference
     deepseek41_gpu.rs DeepSeek-V4.1 GPU model
@@ -134,6 +137,9 @@ floor, and `verify` / `verify-gpu` / `gputest` compare every kernel with exact d
 | `NORMANDY_EXPERT_STORE`, `NORMANDY_EXPERT_RAM_GB`, `NORMANDY_DATA_DIRS`, `NORMANDY_DISK_READERS` | NVMe expert store: on/off, RAM tier, extra shard copies, reader threads per disk |
 | `NORMANDY_LORA`, `NORMANDY_LORA_SCALE` | LoRA adapter GGUF and its scale |
 | `NORMANDY_CTX` | context to allocate (DeepSeek path, default 1M) |
+| `NORMANDY_MTP`, `NORMANDY_NO_MTP` | Qwen4: MTP GGUF to use (default: `mtp-*.gguf` next to the model), none |
+| `NORMANDY_HC_Q6K=1` | Qwen4: hyper-connection weights requantized to Q6_K (faster prompts, slightly less exact) |
+| `NORMANDY_Q4_KV_VRAM` | Qwen4: at most this many KV cache rows on the GPUs (the rest in host memory) |
 | `NORMANDY_CACHE`, `NORMANDY_CACHE_RAM_MB` | kernel cache dir, host-RAM prompt cache (8192 MB) |
 | `NORMANDY_IMAGE_MAX_TOKENS` | image token budget (4096) |
 | `NORMANDY_THREADS` | CPU threads |
@@ -143,6 +149,9 @@ floor, and `verify` / `verify-gpu` / `gputest` compare every kernel with exact d
 
 ## Status
 
-In daily use behind a self-hosted assistant stack on two consumer GPUs. Open work: the Qwen4 architecture, prompt
-GEMM throughput, long-context prompt attention, faster decoding for models without an MTP head, MoE expert pruning
+In daily use behind a self-hosted assistant stack on two consumer GPUs. Open work: prompt GEMM throughput, long-context prompt attention, faster decoding for models without an MTP head, MoE expert pruning
 and requantization for models far larger than RAM.
+
+## License
+
+[MIT](LICENSE): use it, change it, fork it, ship it – keep the copyright notice.
