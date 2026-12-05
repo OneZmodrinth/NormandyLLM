@@ -1081,6 +1081,50 @@ pub fn moe_experts(ge: &Weight, ue: &Weight, de: &Weight, h: &[f32], n: usize, d
         let up: Vec<SendPtr> = u.iter_mut().map(|v| SendPtr(v.as_mut_ptr())).collect();
         let per = fe.div_ceil(CH);
         let pool = crate::pool::pool();
+        if n <= 4 && std::env::var("NORMANDY_MOE_OLD").is_err() {
+            // decode (1-4 tokens): two passes instead of four. Pass 1: gate + up; the thread that finishes an expert's
+            // last chunk computes its activation. Pass 2: by slices of output rows, every expert's down rows, weighted
+            // straight into the output (the slices are disjoint, so no combine pass and no per-expert buffers).
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let done: Vec<AtomicUsize> = (0..active.len()).map(|_| AtomicUsize::new(0)).collect();
+            let aq: Vec<std::sync::OnceLock<Vec<Q8>>> = (0..active.len()).map(|_| std::sync::OnceLock::new()).collect();
+            pool.run(active.len() * 2 * per, &|it| {
+                let (ai, rest) = (it / (2 * per), it % (2 * per));
+                let (which, c) = (rest / per, rest % per);
+                let (w, y) = if which == 0 { (&gv[ai], gp[ai].0) } else { (&uv[ai], up[ai].0) };
+                unsafe { avx::rows(w, &xq[ai], c * CH, ((c + 1) * CH).min(fe), y) };
+                if done[ai].fetch_add(1, Ordering::AcqRel) + 1 == 2 * per {
+                    let m = xq[ai].len();
+                    let (gg, uu) = unsafe { (std::slice::from_raw_parts(gp[ai].0, m * fe), std::slice::from_raw_parts(up[ai].0, m * fe)) };
+                    let v: Vec<Q8> = (0..m).map(|i| {
+                        let a: Vec<f32> = (0..fe).map(|c| { let x = gg[i * fe + c]; x / (1.0 + (-x).exp()) * uu[i * fe + c] }).collect();
+                        quantize_q8(&a)
+                    }).collect();
+                    let _ = aq[ai].set(v);
+                }
+            });
+            const CD: usize = 32;
+            let op = SendPtr(out.as_mut_ptr());
+            pool.run(d.div_ceil(CD), &|c| {
+                let op = op;
+                let (r0, r1) = (c * CD, ((c + 1) * CD).min(d));
+                let mut y = vec![0f32; 4 * d];
+                for (ai, &e) in active.iter().enumerate() {
+                    let q = aq[ai].get().expect("expert activation");
+                    unsafe { avx::rows(&dvw[ai], q, r0, r1, y.as_mut_ptr()) };
+                    for (i, &(t, w)) in toks[e].iter().enumerate() {
+                        let o = unsafe { std::slice::from_raw_parts_mut(op.0.add(t * d), d) };
+                        for r in r0..r1 {
+                            o[r] += w * y[i * d + r];
+                        }
+                    }
+                }
+            });
+            if tr {
+                eprintln!("[trace] moe_experts n={n} (2-pass): {:.1?}", t0.elapsed());
+            }
+            return out;
+        }
         pool.run(active.len() * 2 * per, &|it| {
             let (ai, rest) = (it / (2 * per), it % (2 * per));
             let (which, c) = (rest / per, rest % per);

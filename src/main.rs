@@ -467,6 +467,7 @@ fn q4_gpu(g: &'static Gguf, tok: &normandy::tokenizer::Tokenizer, prompt: &str, 
         logits = m.forward(&mut st, &[next]).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     }
     println!();
+    ka(&mut m, false); // the sleeping kernel would hold up the exit
     let np = ids.len() - n_new;
     eprintln!("[prompt {np} tok in {:.2?} = {:.0} t/s, gen {n_new} tok in {:.2?} = {:.2} t/s]", pp, np as f64 / pp.as_secs_f64(), t2.elapsed(),
               n_new as f64 / t2.elapsed().as_secs_f64().max(1e-9));

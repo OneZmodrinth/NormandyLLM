@@ -1084,7 +1084,7 @@ template <int Q, int G, int S = 0> __device__ __forceinline__ void attn_dec2_t(c
                                                                    int nh, int nkv, int pos0, int chunk, int nsplit, float scale,
                                                                    const int* cells = 0, const int* ncell = 0, int cstride = 0,
                                                                    const unsigned long long* segk = 0, const unsigned long long* segv = 0,
-                                                                   int nvram = 0, int segsz = 1) {
+                                                                   int nvram = 0, int segsz = 1, const uint8_t* stk = 0, const uint8_t* stv = 0) {
     extern __shared__ float dsm[];
     int kvh = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1108,15 +1108,27 @@ template <int Q, int G, int S = 0> __device__ __forceinline__ void attn_dec2_t(c
     for (int p = p0 + 2 * warp; p < p1; p += 16) {
         bool two = p + 1 < p1;
         float k0[8], k1[8], v0[8], v1[8];
-        size_t c0 = S ? cl[p] : p, c1 = S ? (two ? cl[p + 1] : 0) : p + 1;
         int off = kvh * KV<Q>::RB;
-        KV<Q>::load8(S ? cell_ptr(kb, c0, rs, segk, nvram, segsz, off) : kb + c0 * rs, lane, k0);
-        KV<Q>::load8(S ? cell_ptr(vb, c0, rs, segv, nvram, segsz, off) : vb + c0 * rs, lane, v0);
-        if (two) {
-            KV<Q>::load8(S ? cell_ptr(kb, c1, rs, segk, nvram, segsz, off) : kb + c1 * rs, lane, k1);
-            KV<Q>::load8(S ? cell_ptr(vb, c1, rs, segv, nvram, segsz, off) : vb + c1 * rs, lane, v1);
+        if (S) {
+            // negative cell ids: rows staged in device memory (union of a token group's host cells, see q4_union_*)
+            int i0 = cl[p], i1 = two ? cl[p + 1] : 0;
+            const uint8_t* k0p = i0 < 0 ? stk + (size_t)(-i0 - 1) * rs + off : cell_ptr(kb, i0, rs, segk, nvram, segsz, off);
+            const uint8_t* v0p = i0 < 0 ? stv + (size_t)(-i0 - 1) * rs + off : cell_ptr(vb, i0, rs, segv, nvram, segsz, off);
+            KV<Q>::load8(k0p, lane, k0);
+            KV<Q>::load8(v0p, lane, v0);
+            if (two) {
+                const uint8_t* k1p = i1 < 0 ? stk + (size_t)(-i1 - 1) * rs + off : cell_ptr(kb, i1, rs, segk, nvram, segsz, off);
+                const uint8_t* v1p = i1 < 0 ? stv + (size_t)(-i1 - 1) * rs + off : cell_ptr(vb, i1, rs, segv, nvram, segsz, off);
+                KV<Q>::load8(k1p, lane, k1);
+                KV<Q>::load8(v1p, lane, v1);
+            }
+        } else {
+            size_t c0 = p, c1 = p + 1;
+            KV<Q>::load8(kb + c0 * rs, lane, k0);
+            KV<Q>::load8(vb + c0 * rs, lane, v0);
+            if (two) { KV<Q>::load8(kb + c1 * rs, lane, k1); KV<Q>::load8(vb + c1 * rs, lane, v1); }
         }
-        else {
+        if (!two) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) { k1[i] = 0.f; v1[i] = 0.f; }
         }
@@ -1180,8 +1192,8 @@ ATTN_DEC2(q8, 1, 2) ATTN_DEC2(q8, 1, 4) ATTN_DEC2(q8, 1, 6) ATTN_DEC2(q8, 1, 8)
 // the same over a per-token list of cells (QSA: selected blocks + tail); token t reads ncell[t] cells of cells[t * cstride ..]
 #define ATTN_SEL(QN, Q, G) extern "C" __global__ void __launch_bounds__(256) attn_sel_##QN##_g##G(const float* q, const uint8_t* kc, const uint8_t* vc, \
     float* part, float* ml, int nh, int nkv, int chunk, int nsplit, float scale, const int* cells, const int* ncell, int cstride, \
-    const unsigned long long* segk, const unsigned long long* segv, int nvram, int segsz) { \
-    attn_dec2_t<Q, G, 1>(q, kc, vc, part, ml, nh, nkv, 0, chunk, nsplit, scale, cells, ncell, cstride, segk, segv, nvram, segsz); }
+    const unsigned long long* segk, const unsigned long long* segv, int nvram, int segsz, const uint8_t* stk, const uint8_t* stv) { \
+    attn_dec2_t<Q, G, 1>(q, kc, vc, part, ml, nh, nkv, 0, chunk, nsplit, scale, cells, ncell, cstride, segk, segv, nvram, segsz, stk, stv); }
 ATTN_SEL(f16, 0, 2) ATTN_SEL(f16, 0, 4) ATTN_SEL(f16, 0, 8) ATTN_SEL(q8, 1, 2) ATTN_SEL(q8, 1, 4) ATTN_SEL(q8, 1, 8)
 
 // merge the key splits of attn_dec; out = attention * sigmoid(gate). block = one (token, head) row, thread = column
@@ -3438,8 +3450,9 @@ extern "C" __global__ void q4_ring_store(const float* src, float* ring, int pos0
     ring[(size_t)((pos0 + t) % R) * w + c] = src[i];
 }
 // pooled keys of blocks b0 .. b0 + gridDim.x - 1: mean of the kp raw rows, RMSNorm * kn, RoPE at the first member, f16
-extern "C" __global__ void q4_idx_pool(const float* ring, const float* kn, unsigned short* pooled, int b0, int R, int kp, int id,
-                                       int n_rot, float base, float eps, int rope_delta) {
+// pooled row formats: f16 (id x 2 bytes) or, for long contexts, int8 + f32 scale (id + 16 bytes, 16-byte aligned)
+extern "C" __global__ void q4_idx_pool(const float* ring, const float* kn, uint8_t* pooled, int b0, int R, int kp, int id,
+                                       int n_rot, float base, float eps, int rope_delta, int i8) {
     __shared__ float sh[32];
     __shared__ float row[512];
     int b = b0 + blockIdx.x;
@@ -3457,12 +3470,28 @@ extern "C" __global__ void q4_idx_pool(const float* ring, const float* kn, unsig
     __syncthreads();
     rope_row(row, b * kp + rope_delta, n_rot, base, threadIdx.x, blockDim.x);
     __syncthreads();
-    for (int i = threadIdx.x; i < id; i += blockDim.x) pooled[(size_t)b * id + i] = f2h(row[i]);
+    if (!i8) {
+        unsigned short* o = (unsigned short*)(pooled + (size_t)b * id * 2);
+        for (int i = threadIdx.x; i < id; i += blockDim.x) o[i] = f2h(row[i]);
+        return;
+    }
+    float a = 0.f;
+    for (int i = threadIdx.x; i < id; i += blockDim.x) a = fmaxf(a, fabsf(row[i]));
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    __shared__ float wm[32];
+    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
+    __syncthreads();
+    a = 0.f;
+    for (int w = 0; w < (int)(blockDim.x >> 5); ++w) a = fmaxf(a, wm[w]);
+    float qs = a / 127.f, iqs = qs > 0.f ? 1.f / qs : 0.f;
+    int8_t* o = (int8_t*)(pooled + (size_t)b * (id + 16));
+    for (int i = threadIdx.x; i < id; i += blockDim.x) o[i] = (int8_t)__float2int_rn(row[i] * iqs);
+    if (threadIdx.x == 0) *(float*)(o + id) = qs;
 }
 // scores of up to 8 query tokens (t0 ..) against the pooled keys: score[t][b] = sum_h relu(q[t][h] . K[b]) * scale for
 // the pools that token sees (b < (pos0 + t + 1) / kp), -inf beyond. Thread per pool, ID = 128, IH = 4.
-extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const float* q, const unsigned short* pooled, float* score, int nt, int pos0,
-                                                               int kp, int nvmax, int sstride, float scale) {
+extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const float* q, const uint8_t* pooled, float* score, int nt, int pos0,
+                                                               int kp, int nvmax, int sstride, float scale, int i8) {
     __shared__ float4 qs[8 * 4 * 32];
     for (int i = threadIdx.x; i < nt * 4 * 32; i += blockDim.x) qs[i] = ((const float4*)q)[i];
     __syncthreads();
@@ -3473,12 +3502,19 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score(const float* q, c
     for (int t = 0; t < 8; ++t)
 #pragma unroll
         for (int h = 0; h < 4; ++h) acc[t][h] = 0.f;
-    const uint4* kr = (const uint4*)(pooled + (size_t)b * 128);
+    const uint8_t* kr = pooled + (size_t)b * (i8 ? 144 : 256);
+    float ks = i8 ? *(const float*)(kr + 128) : 1.f;
 #pragma unroll 2
     for (int c = 0; c < 16; ++c) {
-        uint4 w = kr[c];
         float k[8];
-        h2f2(w.x, k[0], k[1]); h2f2(w.y, k[2], k[3]); h2f2(w.z, k[4], k[5]); h2f2(w.w, k[6], k[7]);
+        if (i8) {
+            uint2 w = ((const uint2*)kr)[c];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { k[j] = ks * (float)(int8_t)(w.x >> (8 * j)); k[4 + j] = ks * (float)(int8_t)(w.y >> (8 * j)); }
+        } else {
+            uint4 w = ((const uint4*)kr)[c];
+            h2f2(w.x, k[0], k[1]); h2f2(w.y, k[2], k[3]); h2f2(w.z, k[4], k[5]); h2f2(w.w, k[6], k[7]);
+        }
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             if (t < nt) {
@@ -3885,4 +3921,63 @@ extern "C" __global__ void q4_mtp_in(const float* e, const float* h, const float
     float a = rsqrtf(se / d + eps), b = rsqrtf(sq / d + eps);
     float* o = out + (size_t)r * 2 * d;
     for (int i = threadIdx.x; i < d; i += blockDim.x) { o[i] = er[i] * a * we[i]; o[d + i] = hr[i] * b * wh[s * d + i]; }
+}
+
+
+// ---- QSA with the KV cache partly in host memory: a token group's host cells are fetched once per group.
+// 1. one bit per host cell used by any token of the group
+extern "C" __global__ void q4_union_mark(const int* cells, const int* ncell, int cstride, int nvram, unsigned* bits) {
+    int t = blockIdx.y;
+    const int* cl = cells + (size_t)t * cstride;
+    int nc = ncell[t];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nc; i += gridDim.x * blockDim.x) {
+        int c = cl[i];
+        if (c >= nvram) { int h = c - nvram; atomicOr(&bits[h >> 5], 1u << (h & 31)); }
+    }
+}
+// 2. the bit set -> sorted list of host cells (first `cap`), bits cleared for the next group. One block, 1024 threads.
+extern "C" __global__ void __launch_bounds__(1024) q4_union_list(unsigned* bits, int nwords, int* list, int* count, int cap) {
+    __shared__ unsigned sh[32];
+    __shared__ unsigned tot;
+    int per = (nwords + blockDim.x - 1) / blockDim.x, w0 = threadIdx.x * per, w1 = min(nwords, w0 + per);
+    unsigned c = 0;
+    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
+    unsigned before = block_scan(c, sh, &tot);
+    for (int w = w0; w < w1; ++w) {
+        unsigned b = bits[w];
+        if (!b) continue;
+        bits[w] = 0;
+        while (b) {
+            int k = __ffs(b) - 1;
+            b &= b - 1;
+            if ((int)before < cap) list[before] = w * 32 + k;
+            ++before;
+        }
+    }
+    if (threadIdx.x == 0) *count = min((int)tot, cap);
+}
+// 3. staged rows: K and V of the listed host cells -> device staging (block per cell)
+extern "C" __global__ void q4_union_gather(const int* list, const int* count, const unsigned long long* segk, const unsigned long long* segv,
+                                           int segsz, int rowb, uint8_t* stk, uint8_t* stv) {
+    int u = blockIdx.x;
+    if (u >= *count) return;
+    int h = list[u];
+    const uint4* sk = (const uint4*)((const uint8_t*)segk[h / segsz] + (size_t)(h % segsz) * rowb);
+    const uint4* sv = (const uint4*)((const uint8_t*)segv[h / segsz] + (size_t)(h % segsz) * rowb);
+    uint4* dk = (uint4*)(stk + (size_t)u * rowb);
+    uint4* dv = (uint4*)(stv + (size_t)u * rowb);
+    for (int i = threadIdx.x; i < rowb / 16; i += blockDim.x) { dk[i] = sk[i]; dv[i] = sv[i]; }
+}
+// 4. the group's cell lists: staged host cells -> -(slot + 1)
+extern "C" __global__ void q4_union_remap(int* cells, const int* ncell, int cstride, int nvram, const int* list, const int* count) {
+    int t = blockIdx.y;
+    int* cl = cells + (size_t)t * cstride;
+    int nc = ncell[t], n = *count;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nc; i += gridDim.x * blockDim.x) {
+        int c = cl[i];
+        if (c < nvram) continue;
+        int h = c - nvram, lo = 0, hi = n;
+        while (lo < hi) { int m = (lo + hi) >> 1; if (list[m] < h) lo = m + 1; else hi = m; }
+        if (lo < n && list[lo] == h) cl[i] = -(lo + 1);
+    }
 }

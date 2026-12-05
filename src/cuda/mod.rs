@@ -182,13 +182,39 @@ impl Device {
         self.d2h(b.ptr + (off * 4) as u64, unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) })
     }
 
-    /// host -> device through the pinned staging buffer (synchronous)
+    /// host -> device through the pinned staging buffer: the data is copied out of `data` before this returns, the
+    /// transfer itself runs in stream order (the staging buffer is only reused after a sync, see the start of the loop)
     fn h2d(&self, dst: CUdeviceptr, data: &[u8]) -> Result<(), String> {
         self.bind();
         for (i, c) in data.chunks(PIN).enumerate() {
+            self.sync()?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), self.pinned, c.len()) };
             chk(drv(), unsafe { (drv().cuMemcpyHtoDAsync_v2)(dst + (i * PIN) as u64, self.pinned as *const c_void, c.len(), self.stream) }, "write")?;
-            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// several device ranges -> host with one wait (staging buffer, falls back to one read each when too large)
+    pub fn read_many(&self, parts: &mut [(CUdeviceptr, &mut [u8])]) -> Result<(), String> {
+        self.bind();
+        let total: usize = parts.iter().map(|p| p.1.len()).sum();
+        if total > PIN {
+            for p in parts.iter_mut() {
+                self.d2h(p.0, p.1)?;
+            }
+            return Ok(());
+        }
+        // (a pending upload from the staging buffer finishes first: same stream)
+        let mut off = 0usize;
+        for (src, buf) in parts.iter() {
+            chk(drv(), unsafe { (drv().cuMemcpyDtoHAsync_v2)(self.pinned.add(off) as *mut c_void, *src, buf.len(), self.stream) }, "read")?;
+            off += buf.len().div_ceil(16) * 16;
+        }
+        self.sync()?;
+        off = 0;
+        for (_, buf) in parts.iter_mut() {
+            unsafe { std::ptr::copy_nonoverlapping(self.pinned.add(off), buf.as_mut_ptr(), buf.len()) };
+            off += buf.len().div_ceil(16) * 16;
         }
         Ok(())
     }

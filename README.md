@@ -62,6 +62,15 @@ identical requests:
 | prompt 4.6k tokens, ctx 16384 | **571 tok/s** | 508 tok/s |
 | image 640x488 (320-token prompt) | 1463 ms | **1002 ms** |
 
+Qwen4 35B-A3B (`qwen4exp`, Q4_K_M) on the same two cards, **1M-token context** configured, vision + MTP, 25 of 40 expert
+layers on the GPUs (the rest on the CPU), KV cache beyond the first ~57k tokens in host memory:
+
+| | Normandy |
+|---|---|
+| generation, short prompts | **56–58 tok/s** |
+| prompt 35k tokens / generation after it | **221 tok/s** / **58 tok/s** |
+| prompt 142k tokens / generation after it | **198 tok/s** (12 min) / **37 tok/s** |
+
 ## Build
 
 ```sh
@@ -140,6 +149,10 @@ floor, and `verify` / `verify-gpu` / `gputest` compare every kernel with exact d
 | `NORMANDY_MTP`, `NORMANDY_NO_MTP` | Qwen4: MTP GGUF to use (default: `mtp-*.gguf` next to the model), none |
 | `NORMANDY_HC_Q6K=1` | Qwen4: hyper-connection weights requantized to Q6_K (faster prompts, slightly less exact) |
 | `NORMANDY_Q4_KV_VRAM` | Qwen4: at most this many KV cache rows on the GPUs (the rest in host memory) |
+| `NORMANDY_Q4_STAGE` | Qwen4 prompts with KV rows in host memory: host cells fetched once per token group into a device buffer of this many rows (16384; 0 = read host memory directly) – results are bit-identical |
+| `NORMANDY_Q4_SEG` | Qwen4: rows per host-memory KV segment (65536) |
+| `NORMANDY_Q4_POOL_F16=1`, `NORMANDY_Q4_POOL_I8=1` | Qwen4 indexer keys: keep f16 above 128k context / force int8 (int8 vs f16 on text: perplexity equal, top-1 98 %, KL 0.005) |
+| `NORMANDY_MOE_OLD=1` | the previous CPU path for MoE experts in host memory (the default one decodes ~20 % faster, identical output) |
 | `NORMANDY_CACHE`, `NORMANDY_CACHE_RAM_MB` | kernel cache dir, host-RAM prompt cache (8192 MB) |
 | `NORMANDY_IMAGE_MAX_TOKENS` | image token budget (4096) |
 | `NORMANDY_THREADS` | CPU threads |

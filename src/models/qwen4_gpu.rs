@@ -60,6 +60,9 @@ pub(super) struct Dims {
     pub ple_k: usize,
     pub ple_dil: usize,
     pub ring: usize,
+    /// pooled indexer keys as int8 + scale (contexts > 128k: 44 % fewer bytes to score every token) or f16
+    pub pool_i8: bool,
+    pub prow: usize,
 }
 
 impl Dims {
@@ -118,9 +121,26 @@ pub(super) struct Q4S {
     ncell: Buf,
     apart: Buf,
     aml: Buf,
+    /// KV cache partly in host memory: union of a token group's host cells, staged on the device
+    uni: Option<Uni>,
+}
+
+struct Uni {
+    bits: Buf,
+    nwords: usize,
+    list: Buf,
+    count: Buf,
+    cap: usize,
+    stk: Buf,
+    stv: Buf,
 }
 
 /// host KV segment: cells per segment (NORMANDY_Q4_seg() for tests)
+/// staging capacity (host cells per token group) for prompts with KV cells in host memory; 0 = read host memory directly
+fn stage_cap() -> usize {
+    std::env::var("NORMANDY_Q4_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(16384).min(1 << 20)
+}
+
 fn seg() -> usize {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("NORMANDY_Q4_seg()").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
@@ -155,27 +175,35 @@ impl Q4Host {
 
 /// attention token groups (partials buffer) and indexer scoring groups
 const SEL_TG: usize = 32;
-const SCORE_TG: usize = 8;
+const SCORE_TG: usize = 32;
 
 pub(super) fn is_q4(g: &Gguf) -> bool {
     g.str("general.architecture").map(|a| a.starts_with("qwen4")).unwrap_or(false)
 }
 
+/// pooled indexer keys as int8 (+ scale) above 128k context; NORMANDY_Q4_POOL_F16 keeps f16, NORMANDY_Q4_POOL_I8 forces int8
+fn pool_i8(max_ctx: usize) -> bool {
+    std::env::var("NORMANDY_Q4_POOL_I8").is_ok() || (max_ctx > 131072 && std::env::var("NORMANDY_Q4_POOL_F16").is_err())
+}
+
 /// GPU bytes of one attention layer's pooled indexer keys for a context of max_ctx tokens
 pub(super) fn pooled_bytes(g: &Gguf, max_ctx: usize) -> usize {
     match super::super::qwen4::Config::from_gguf(g) {
-        Ok(c) if c.kpool > 0 => (max_ctx / c.kpool + 1) * c.idx_dim * 2,
+        Ok(c) if c.kpool > 0 => (max_ctx / c.kpool + 1) * if pool_i8(max_ctx) { c.idx_dim + 16 } else { c.idx_dim * 2 },
         _ => 0,
     }
 }
 
-pub(super) fn dims(c: &super::super::qwen4::Config, chunk: usize) -> Dims {
+pub(super) fn dims(c: &super::super::qwen4::Config, chunk: usize, max_ctx: usize) -> Dims {
     let ple_dil = c.ple_ngram.max(1);
+    let i8 = pool_i8(max_ctx);
     Dims {
         hc: c.hc, lr: c.hc_lr, ih: c.idx_heads, id: c.idx_dim, ntop: if c.kpool > 0 { c.idx_topk / c.kpool } else { 0 }, kp: c.kpool,
         ple_in: c.ple_heads() * c.ple_dim, ple_k: c.ple_kernel, ple_dil,
         // rows behind the current chunk that are still read: the PLE conv history / the tail of the last block (+ drafts)
         ring: chunk + (c.ple_kernel.max(1) - 1) * ple_dil + c.kpool + 16,
+        pool_i8: i8,
+        prow: if i8 { c.idx_dim + 16 } else { c.idx_dim * 2 },
     }
 }
 
@@ -259,13 +287,13 @@ pub(super) fn delta_mixer(dev: &Device, g: &'static Gguf, il: usize, cfg: &super
     })
 }
 
-pub(super) fn load_model(g: &'static Gguf, dev0: &Device, chunk: usize, up: Up, upf: UpF, kv_vram: usize) -> Result<Q4M, String> {
+pub(super) fn load_model(g: &'static Gguf, dev0: &Device, chunk: usize, up: Up, upf: UpF, kv_vram: usize, max_ctx: usize) -> Result<Q4M, String> {
     let cfg = super::super::qwen4::Config::from_gguf(g)?;
     let ple_table = g.tensor("per_layer_token_embd.weight").map(|t| Weight::from(g, t));
     let ple_layer = if ple_table.is_some() { cfg.ple_layer } else { None };
     // NORMANDY_Q4_KV_VRAM: fewer GPU rows (tests of the host part)
     let kv_vram = std::env::var("NORMANDY_Q4_KV_VRAM").ok().and_then(|v| v.parse::<usize>().ok()).map_or(kv_vram, |x| x.min(kv_vram).max(4096));
-    Ok(Q4M { mtp: None, d: dims(&cfg, chunk), kv_vram, head: hcw(dev0, g, "output_hc", false, up)?, ple_table, ple_layer, cfg })
+    Ok(Q4M { mtp: None, d: dims(&cfg, chunk, max_ctx), kv_vram, head: hcw(dev0, g, "output_hc", false, up)?, ple_table, ple_layer, cfg })
 }
 
 /// the MTP GGUF of a Qwen4 model: NORMANDY_MTP=path, else an "mtp-*.gguf" next to the model (NORMANDY_NO_MTP=1: none)
@@ -365,12 +393,57 @@ pub(super) fn scratch(dev: &Device, m: &Q4M, c: &super::super::qwen35::Config, c
         gate: f(chunk * rw)?, pkey: f(chunk * rw)?, pval: f(chunk * c.n_embd)?, pgated: f(chunk * rw)?, pemb: f(chunk * d.ple_in)?,
         ikr: f(chunk * d.id)?, iq: f(chunk * d.ih * d.id)?, scores: f(SCORE_TG * sstride)?, sstride, cells: f(chunk * mc)?, ncell: f(chunk)?,
         apart: f(SEL_TG.max(MAX_LOGITS) * c.n_head * nsplit * c.head_dim)?, aml: f(SEL_TG.max(MAX_LOGITS) * c.n_head * nsplit * 2)?,
+        uni: if let (true, cap @ 1..) = (max_ctx > m.kv_vram, stage_cap()) {
+            let nwords = max_ctx / 32 + 1;   // max_ctx, not kv_vram: fit_q4_state may still lower kv_vram
+            let row = c.n_head_kv * super::kv_row_bytes(c.head_dim == 256 && std::env::var("NORMANDY_KV").map(|v| v != "f16").unwrap_or(true), c.head_dim);
+            let bits = dev.alloc(nwords * 4)?;
+            dev.zero(&bits)?;
+            Some(Uni { bits, nwords, list: f(cap)?, count: f(1)?, cap, stk: dev.alloc(cap * row)?, stv: dev.alloc(cap * row)? })
+        } else {
+            None
+        },
     })
 }
 
 impl GpuModel {
     fn q4d(&self) -> Dims {
         self.q4.as_ref().unwrap().d
+    }
+
+    /// The placement estimates; this measures. After the weights, scratch and vision encoder are on the GPUs, allocate a
+    /// state once: if it does not fit, or leaves less than the margin free on a GPU (kernels load later, the desktop
+    /// grows), keep fewer KV rows on the GPUs (the rest lives in host memory anyway) and try again.
+    pub(super) fn fit_q4_state(&mut self) -> Result<(), String> {
+        let margin: u64 = std::env::var("NORMANDY_VRAM_MARGIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(250) << 20;
+        let planned = self.q4.as_ref().map_or(0, |m| m.kv_vram);
+        loop {
+            let kv = self.q4.as_ref().unwrap().kv_vram;
+            let short = match self.new_state() {
+                Ok(st) => {
+                    let lack = self.devs.iter().map(|d| margin.saturating_sub(d.mem_info().0 as u64)).max().unwrap_or(0);
+                    drop(st);
+                    lack
+                }
+                Err(e) if e.contains("out of memory") => u64::MAX,
+                Err(e) => return Err(e),
+            };
+            if short == 0 {
+                if kv < planned {
+                    eprintln!("[normandy] measured: {kv} KV rows on the GPUs instead of {planned} (keeps {} MB free per GPU)", margin >> 20);
+                }
+                return Ok(());
+            }
+            // rows of KV on the busiest GPU: K + V of every attention layer there
+            let c = &self.cfg;
+            let row = 2 * c.n_head_kv * super::kv_row_bytes(self.kv_q8, c.head_dim);
+            let per_dev = (0..self.devs.len()).map(|d| self.layers.iter().filter(|l| l.dev == d && !matches!(l.mixer, Mixer::Delta { .. })).count()).max().unwrap_or(1).max(1);
+            let drop_rows = if short == u64::MAX { kv / 8 } else { (short as usize).div_ceil(row * per_dev) };
+            let next = kv.saturating_sub(drop_rows.max(1024)) / 1024 * 1024;
+            if next < 4096 {
+                return Err("not enough GPU memory for 4096 cached tokens next to the model".into());
+            }
+            self.q4.as_mut().unwrap().kv_vram = next;
+        }
     }
 
     pub(super) fn new_state_q4(&self) -> Result<Q4St, String> {
@@ -388,7 +461,7 @@ impl GpuModel {
             }
             let qsa = q.qsa.is_some();
             s.idx_ring.push(if qsa { Some(dev.alloc(dm.ring * dm.id * 4)?) } else { None });
-            s.pooled.push(if qsa { Some(dev.alloc((self.max_ctx / dm.kp + 1) * dm.id * 2)?) } else { None });
+            s.pooled.push(if qsa { Some(dev.alloc((self.max_ctx / dm.kp + 1) * dm.prow)?) } else { None });
             s.idx_ps.push(if qsa { Some(dev.alloc(PS_SLOTS * dm.kp.max(2) * dm.id * 4)?) } else { None });
             let attn = matches!(l.mixer, Mixer::Attn { .. });
             s.kv_host.push(vec![]);
@@ -505,7 +578,7 @@ impl GpuModel {
         if b1 > b0 {
             dev.launch("q4_idx_pool", (b1 - b0) as u32, 128, 0, &[Arg::P(ring), Arg::P(w.ik_norm.ptr), Arg::P(pooled), Arg::I(b0 as i32),
                 Arg::I(dm.ring as i32), Arg::I(kp as i32), Arg::I(id as i32), Arg::I(c.n_rot as i32), Arg::F(c.rope_base), Arg::F(c.eps),
-                Arg::I(self.rope_delta as i32)])?;
+                Arg::I(self.rope_delta as i32), Arg::I(dm.pool_i8 as i32)])?;
         }
         Ok(())
     }
@@ -533,9 +606,13 @@ impl GpuModel {
         let scale = 1.0 / (id as f32).sqrt();
         for g0 in (0..n).step_by(SCORE_TG) {
             let nt = SCORE_TG.min(n - g0);
-            dev.launch("q4_idx_score", (nvmax as u32).div_ceil(256).max(1), 256, 0, &[Arg::P(q.iq.ptr + (g0 * ih * id * 4) as u64), Arg::P(pooled),
-                Arg::P(q.scores.ptr), Arg::I(nt as i32), Arg::I((pos + g0) as i32), Arg::I(kp as i32), Arg::I(nvmax as i32), Arg::I(q.sstride as i32),
-                Arg::F(scale)])?;
+            // the score kernel takes up to 8 query tokens per launch
+            for s0 in (0..nt).step_by(8) {
+                let ns = 8.min(nt - s0);
+                dev.launch("q4_idx_score", (nvmax as u32).div_ceil(256).max(1), 256, 0, &[Arg::P(q.iq.ptr + ((g0 + s0) * ih * id * 4) as u64),
+                    Arg::P(pooled), Arg::P(q.scores.ptr + (s0 * q.sstride * 4) as u64), Arg::I(ns as i32), Arg::I((pos + g0 + s0) as i32),
+                    Arg::I(kp as i32), Arg::I(nvmax as i32), Arg::I(q.sstride as i32), Arg::F(scale), Arg::I(dm.pool_i8 as i32)])?;
+            }
             dev.launch("q4_idx_topk", nt as u32, 1024, 0, &[Arg::P(q.scores.ptr), Arg::I(q.sstride as i32), Arg::I((pos + g0) as i32), Arg::I(kp as i32),
                 Arg::I(dm.ntop as i32), Arg::P(q.cells.ptr + (g0 * mc * 4) as u64), Arg::P(q.ncell.ptr + (g0 * 4) as u64), Arg::I(mc as i32)])?;
         }
@@ -655,15 +732,28 @@ impl GpuModel {
         let nsplit = mc.div_ceil(chunk);
         let name = format!("attn_sel_{}_g{g}", if self.kv_q8 { "q8" } else { "f16" });
         let kvv = self.q4.as_ref().unwrap().kv_vram;
+        let rowb = self.kv_row();
         let smem = ((8 * g * 256 + 16 * g) * 4) as u32;
         let row = (nh * hd * 4) as u64;
         for t0 in (0..n).step_by(SEL_TG) {
             let nt = SEL_TG.min(n - t0);
             let dev = &mut self.devs[dv];
+            let (cl, nc) = (q.cells.ptr + (t0 * mc * 4) as u64, q.ncell.ptr + (t0 * 4) as u64);
+            // a group of prompt tokens with cells in host memory: fetch each host cell once (neighbouring tokens
+            // pick mostly the same blocks), then the attention reads device memory only
+            let (mut stk, mut stv) = (0u64, 0u64);
+            if let (Some(u), true) = (&q.uni, nt >= 8) {
+                dev.launch2("q4_union_mark", (8, nt as u32), 256, 0, &[Arg::P(cl), Arg::P(nc), Arg::I(mc as i32), Arg::I(kvv as i32), Arg::P(u.bits.ptr)])?;
+                dev.launch("q4_union_list", 1, 1024, 0, &[Arg::P(u.bits.ptr), Arg::I(u.nwords as i32), Arg::P(u.list.ptr), Arg::P(u.count.ptr), Arg::I(u.cap as i32)])?;
+                dev.launch("q4_union_gather", u.cap as u32, 64, 0, &[Arg::P(u.list.ptr), Arg::P(u.count.ptr), Arg::P(segt.0), Arg::P(segt.1),
+                    Arg::I(seg() as i32), Arg::I(rowb as i32), Arg::P(u.stk.ptr), Arg::P(u.stv.ptr)])?;
+                dev.launch2("q4_union_remap", (8, nt as u32), 256, 0, &[Arg::P(cl), Arg::P(nc), Arg::I(mc as i32), Arg::I(kvv as i32), Arg::P(u.list.ptr), Arg::P(u.count.ptr)])?;
+                (stk, stv) = (u.stk.ptr, u.stv.ptr);
+            }
             dev.launch3(&name, (nkv as u32, nsplit as u32, nt as u32), 256, smem, &[Arg::P(s.q.ptr + t0 as u64 * row), Arg::P(kc), Arg::P(vc),
                 Arg::P(q.apart.ptr), Arg::P(q.aml.ptr), Arg::I(nh as i32), Arg::I(nkv as i32), Arg::I(chunk as i32), Arg::I(nsplit as i32),
                 Arg::F(1.0 / (hd as f32).sqrt()), Arg::P(q.cells.ptr + (t0 * mc * 4) as u64), Arg::P(q.ncell.ptr + (t0 * 4) as u64), Arg::I(mc as i32),
-                Arg::P(segt.0), Arg::P(segt.1), Arg::I(kvv as i32), Arg::I(seg() as i32)])?;
+                Arg::P(segt.0), Arg::P(segt.1), Arg::I(kvv as i32), Arg::I(seg() as i32), Arg::P(stk), Arg::P(stv)])?;
             dev.launch("attn_comb", (nt * nh) as u32, 256, 0, &[Arg::P(q.apart.ptr), Arg::P(q.aml.ptr), Arg::P(s.gate.ptr + t0 as u64 * row),
                 Arg::P(s.o.ptr + t0 as u64 * row), Arg::I(nsplit as i32)])?;
         }
@@ -1051,7 +1141,7 @@ impl GpuModel {
             h.idx.push(match (&q4s.idx_ps[il], &q4s.pooled[il]) {
                 (Some(ps), Some(pooled)) => {
                     let k = dm.kp.max(2);
-                    Some((rd(dev, ps.ptr + (slot * k * dm.id * 4) as u64, k * dm.id * 4)?, rd(dev, pooled.ptr, pos / dm.kp * dm.id * 2)?))
+                    Some((rd(dev, ps.ptr + (slot * k * dm.id * 4) as u64, k * dm.id * 4)?, rd(dev, pooled.ptr, pos / dm.kp * dm.prow)?))
                 }
                 _ => None,
             });

@@ -612,7 +612,7 @@ impl GpuModel {
         } else {
             None
         };
-        let mut q4m = if is_q4 { Some(q4::load_model(g, &devs[0], chunk, &up, &upf, kv_vram)?) } else { None };
+        let mut q4m = if is_q4 { Some(q4::load_model(g, &devs[0], chunk, &up, &upf, kv_vram, max_ctx)?) } else { None };
         if let (Some(gm), Some(m)) = (q4_mtp, q4m.as_mut()) {
             let rw = m.d.hc * cfg.n_embd;
             let (layer, mtp) = q4::load_mtp(&devs[0], gm, cfg.n_layer, q4_mtp_exp_gpu, &up, chunk, rw)?;
@@ -682,8 +682,12 @@ impl GpuModel {
             }
             None => None,
         };
-        Ok(GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, chunk, rope_delta: 0, use_pos3: false, vision, draft_vocab: None,
-                      taps: None, pending: false, spec: true, q4: q4m, cur_toks: vec![] })
+        let mut model = GpuModel { embd: w("token_embd.weight")?, cfg, devs, layers, mtp, scratch, out_norm, output, logits, hn, me, mh, mc, max_ctx, kv_q8, max_draft, snap_n: 0, chunk, rope_delta: 0, use_pos3: false, vision, draft_vocab: None,
+                      taps: None, pending: false, spec: true, q4: q4m, cur_toks: vec![] };
+        if model.q4.is_some() {
+            model.fit_q4_state()?;
+        }
+        Ok(model)
     }
 
     pub fn encode_image(&mut self, img: &crate::image::Rgb) -> Result<crate::models::vision::ImageEmb, String> {
@@ -1165,15 +1169,15 @@ impl GpuModel {
         } else if let Some((ge, ue, de)) = cpu {
             // experts in host memory: h and the routing to the CPU, the combined expert output back
             let mut h = vec![0f32; n * d];
+            let mut idf = vec![0f32; nk];
+            let mut wts = vec![0f32; nk];
             {
                 let _p = crate::prof::scope("moe: wait for GPU + h to host");
-                dev.read_f32(&s.h, 0, &mut h)?;
+                let b = |v: &mut Vec<f32>| unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) };
+                let (hb, ib, wb) = (b(&mut h), b(&mut idf), b(&mut wts));
+                dev.read_many(&mut [(s.h.ptr, hb), (ms.ids.ptr, ib), (ms.wts.ptr, wb)])?;
             }
-            let mut idf = vec![0f32; nk];
-            dev.read_f32(&ms.ids, 0, &mut idf)?;
             let ids: Vec<usize> = idf.iter().map(|v| v.to_bits() as usize).collect();
-            let mut wts = vec![0f32; nk];
-            dev.read_f32(&ms.wts, 0, &mut wts)?;
             let t1 = std::time::Instant::now();
             let out = crate::cpu::moe_experts(ge, ue, de, &h, n, d, fe, &ids, &wts, k);
             let t2 = std::time::Instant::now();
