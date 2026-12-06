@@ -323,7 +323,16 @@ fn handle(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u16, String)
             };
             let cap = std::env::var("NORMANDY_PROMPT_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4096) << 20;
             let t = std::time::Instant::now();
-            let mut e = sh.engine.lock().unwrap();
+            // a request still running (e.g. a long prompt whose client is already gone): stop it, keep what is valid
+            let mut e = match sh.engine.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    crate::engine::CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    sh.engine.lock().unwrap_or_else(|p| p.into_inner())
+                }
+            };
+            crate::engine::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
             let (n, b) = e.save_cache(&path, &tag, cap).map_err(|x| (500, x))?;
             eprintln!("[normandy] prompt cache: {n} entries ({} MB) saved in {:.1?}", b >> 20, t.elapsed());
             respond(s, 200, &obj(vec![("entries", Json::n(n as f64)), ("bytes", Json::n(b as f64)),

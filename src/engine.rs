@@ -7,7 +7,11 @@ use crate::models::qwen35::{Model, State};
 use crate::models::qwen35_gpu::{GpuModel, GpuState};
 use crate::models::vision::ImageEmb;
 use crate::tokenizer::Tokenizer;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// set by the server (e.g. /cache/save before a restart): the running prompt is dropped, the running answer ends early
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// prompt element: a token, or an image (its rows of input embeddings) with a content key for the prompt cache
 #[derive(Clone)]
@@ -256,7 +260,17 @@ impl Engine {
 
     fn forward(&mut self, toks: &[u32]) -> Result<Vec<f32>, String> {
         match &mut self.be {
-            Backend::Gpu(m, st) => m.forward(st, toks),
+            Backend::Gpu(m, st) => {
+                // long prompts in pieces, so a cancel does not wait for the whole prompt (same result as one call)
+                let mut logits = vec![];
+                for part in toks.chunks(1024) {
+                    if CANCEL.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    logits = m.forward(st, part)?;
+                }
+                Ok(logits)
+            }
             Backend::Cpu(m, st, _) => {
                 let h = m.forward(st, toks, None);
                 let d = m.cfg.n_embd;
@@ -444,6 +458,15 @@ impl Engine {
     /// Bring the state to `items`, reusing the current state or a checkpoint whose rows are a prefix of it.
     /// Returns (logits after the last prompt row, number of reused rows).
     pub fn prefill(&mut self, items: &[Item]) -> Result<(Vec<f32>, usize), String> {
+        let r = self.prefill_inner(items);
+        if r.is_err() {
+            // the state may be half way through the prompt: never reuse it directly, only the checkpoints / RAM cache
+            self.tokens.clear();
+        }
+        r
+    }
+
+    fn prefill_inner(&mut self, items: &[Item]) -> Result<(Vec<f32>, usize), String> {
         let prompt = item_keys(items);
         if prompt.is_empty() {
             return Err("empty prompt".into());
@@ -562,6 +585,10 @@ impl Engine {
         let eot = self.tok.eot.clone();
         let mut next = sample(&logits, s, &mut rng);
         loop {
+            if CANCEL.load(Ordering::Relaxed) {
+                st.finish = "cancelled";
+                break;
+            }
             if ka_t.elapsed().as_secs() >= 20 {
                 self.keepalive(true);
                 ka_t = std::time::Instant::now();
