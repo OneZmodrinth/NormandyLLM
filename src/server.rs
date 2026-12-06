@@ -19,6 +19,16 @@ pub struct ServerCfg {
     pub model_path: String,
     /// chat template / tool-call syntax of the model
     pub family: chat::Family,
+    /// recommended sampling from the model file, for requests that set none
+    pub sampling: SamplingDefaults,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+    pub min_p: Option<f32>,
 }
 
 struct Shared {
@@ -101,22 +111,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn sampling_from(b: &Json, default_max: usize) -> Sampling {
+fn sampling_from(b: &Json, default_max: usize, d: &SamplingDefaults) -> Sampling {
     let mut s = Sampling::default();
     let f = |k: &str| b.get(k).and_then(|v| v.num());
-    if let Some(t) = f("temperature") {
-        s.temperature = t as f32;
-    } else {
-        s.temperature = 0.8;
+    s.temperature = f("temperature").map(|t| t as f32).or(d.temperature).unwrap_or(0.8);
+    if let Some(v) = f("top_k").map(|v| v.max(0.0) as usize).or(d.top_k) {
+        s.top_k = v;
     }
-    if let Some(v) = f("top_k") {
-        s.top_k = v.max(0.0) as usize;
+    if let Some(v) = f("top_p").map(|v| v as f32).or(d.top_p) {
+        s.top_p = v;
     }
-    if let Some(v) = f("top_p") {
-        s.top_p = v as f32;
-    }
-    if let Some(v) = f("min_p") {
-        s.min_p = v as f32;
+    if let Some(v) = f("min_p").map(|v| v as f32).or(d.min_p) {
+        s.min_p = v;
     }
     if let Some(v) = f("seed") {
         if v >= 0.0 {
@@ -341,7 +347,7 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
     }
     let stream = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
     let include_usage = b.path(&["stream_options", "include_usage"]).and_then(|v| v.bool()).unwrap_or(false);
-    let samp = sampling_from(&b, sh.n_ctx);
+    let samp = sampling_from(&b, sh.n_ctx, &sh.cfg.sampling);
     let mut e = sh.engine.lock().unwrap();
     let ids = e.tok.encode(&prompt, true);
     // <|image_pad|> placeholders -> the images' embedding rows, in order
@@ -450,7 +456,7 @@ fn chat_completions(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u1
 /// llama-server's native /completion (and OpenAI /v1/completions): raw prompt text or token ids
 fn completion(sh: &Shared, req: &Req, s: &mut TcpStream, openai: bool) -> Result<(), (u16, String)> {
     let b = body_json(req)?;
-    let samp = sampling_from(&b, if openai { 16 } else { sh.n_ctx });
+    let samp = sampling_from(&b, if openai { 16 } else { sh.n_ctx }, &sh.cfg.sampling);
     let stream = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
     let mut e = sh.engine.lock().unwrap();
     let ids: Vec<u32> = match b.get("prompt") {

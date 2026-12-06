@@ -1010,7 +1010,16 @@ fn serve_cmd(args: &[String]) {
         alias = Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
     }
     let family = if g.str("general.architecture").unwrap_or("").starts_with("qwen4") { normandy::chat::Family::Qwen4 } else { normandy::chat::Family::Qwen35 };
-    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model, family };
+    // the sampling the model's authors recommend (general.sampling.* in the GGUF): used when a request sets none
+    let defaults = normandy::server::SamplingDefaults {
+        temperature: g.f32("general.sampling.temp"), top_p: g.f32("general.sampling.top_p"),
+        top_k: g.u64("general.sampling.top_k").map(|v| v as usize), min_p: g.f32("general.sampling.min_p"),
+    };
+    if defaults.temperature.is_some() || defaults.top_p.is_some() || defaults.top_k.is_some() {
+        println!("[normandy] default sampling from the model: temperature {:?}, top_p {:?}, top_k {:?}, min_p {:?}",
+                 defaults.temperature, defaults.top_p, defaults.top_k, defaults.min_p);
+    }
+    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model, family, sampling: defaults };
     if let Err(e) = normandy::server::serve(engine, cfg) {
         eprintln!("[normandy] {e}");
         std::process::exit(1);
