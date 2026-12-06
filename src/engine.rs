@@ -333,6 +333,88 @@ impl Engine {
         Ok(())
     }
 
+    /// Prompt cache across restarts: the current conversation's turn checkpoint and the RAM entries (newest first, at
+    /// most `cap` bytes) go into one file; `tag` names model + settings, so a file never meets another model.
+    /// Returns (entries, bytes).
+    pub fn save_cache(&mut self, path: &std::path::Path, tag: &str, cap: usize) -> Result<(usize, usize), String> {
+        use crate::models::qwen35_gpu::pc;
+        use std::io::Write;
+        if !matches!(self.be, Backend::Gpu(..)) {
+            return Ok((0, 0));
+        }
+        for slot in [CK_TURN, CK_END] {
+            if let Some((t, _)) = &self.ckpt[slot] {
+                if !self.host.iter().any(|(k, _)| k == t) {
+                    self.save_host(slot)?;
+                }
+                break;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+        let mut picked = vec![];
+        let mut total = 0usize;
+        for (k, h) in self.host.iter().rev() {
+            if total + h.bytes() > cap {
+                continue;
+            }
+            total += h.bytes();
+            picked.push((k, h));
+        }
+        let io = |e: std::io::Error| e.to_string();
+        w.write_all(b"NMDPC001").map_err(io)?;
+        pc::bytes(&mut w, tag.as_bytes()).map_err(io)?;
+        pc::u(&mut w, picked.len() as u64).map_err(io)?;
+        for (k, h) in &picked {
+            pc::u32s(&mut w, k).map_err(io)?;
+            h.write_to(&mut w).map_err(io)?;
+        }
+        w.flush().map_err(io)?;
+        drop(w);
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok((picked.len(), total))
+    }
+
+    /// the counterpart of save_cache: entries of a matching file go into the RAM prompt cache. Returns (entries, bytes).
+    pub fn load_cache(&mut self, path: &std::path::Path, tag: &str) -> Result<(usize, usize), String> {
+        use crate::models::qwen35_gpu::{pc, HostState};
+        use std::io::Read;
+        if !matches!(self.be, Backend::Gpu(..)) {
+            return Ok((0, 0));
+        }
+        let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut r = std::io::BufReader::with_capacity(8 << 20, f);
+        let io = |e: std::io::Error| e.to_string();
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).map_err(io)?;
+        if &magic != b"NMDPC001" || pc::rbytes(&mut r).map_err(io)? != tag.as_bytes() {
+            return Err("prompt cache file of another model or version".into());
+        }
+        let n = pc::ru(&mut r).map_err(io)? as usize;
+        let mut got = vec![];
+        for _ in 0..n {
+            let k = pc::ru32s(&mut r).map_err(io)?;
+            let h = HostState::read_from(&mut r).map_err(io)?;
+            got.push((k, h));
+        }
+        // the file is newest first: pick within the RAM budget in that order, then add oldest first (newest ends last)
+        let mut bytes = 0;
+        let mut keep = vec![];
+        for (k, h) in got {
+            if bytes + h.bytes() <= self.host_budget {
+                bytes += h.bytes();
+                keep.push((k, h));
+            }
+        }
+        let cnt = keep.len();
+        for (k, h) in keep.into_iter().rev() {
+            self.host.retain(|(x, _)| *x != k);
+            self.host.push((k, h));
+        }
+        Ok((cnt, bytes))
+    }
+
     fn save_ckpt(&mut self, slot: usize, logits: Option<Vec<f32>>) -> Result<(), String> {
         match &mut self.be {
             Backend::Gpu(m, st) => m.save_prompt(st, slot)?,

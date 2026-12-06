@@ -21,6 +21,8 @@ pub struct ServerCfg {
     pub family: chat::Family,
     /// recommended sampling from the model file, for requests that set none
     pub sampling: SamplingDefaults,
+    /// prompt cache across restarts: file + identity of model and settings (NORMANDY_PROMPT_CACHE_DIR)
+    pub prompt_cache: Option<(std::path::PathBuf, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -312,6 +314,20 @@ fn handle(sh: &Shared, req: &Req, s: &mut TcpStream) -> Result<(), (u16, String)
             let msgs = b.get("messages").and_then(|m| m.arr()).ok_or((400, "messages required".to_string()))?;
             let (p, _) = chat::render(msgs, b.get("tools").and_then(|t| t.arr()), &chat_opts(&b, sh.cfg.family)).map_err(|e| (400, e))?;
             respond(s, 200, &obj(vec![("prompt", Json::s(&p))]).dump());
+            Ok(())
+        }
+        ("POST", "/cache/save") => {
+            // before a restart (Rocky's core stops): the prompt cache into a file, loaded again at the next start
+            let Some((path, tag)) = sh.cfg.prompt_cache.clone() else {
+                return Err((404, "no prompt cache directory configured (NORMANDY_PROMPT_CACHE_DIR)".into()));
+            };
+            let cap = std::env::var("NORMANDY_PROMPT_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4096) << 20;
+            let t = std::time::Instant::now();
+            let mut e = sh.engine.lock().unwrap();
+            let (n, b) = e.save_cache(&path, &tag, cap).map_err(|x| (500, x))?;
+            eprintln!("[normandy] prompt cache: {n} entries ({} MB) saved in {:.1?}", b >> 20, t.elapsed());
+            respond(s, 200, &obj(vec![("entries", Json::n(n as f64)), ("bytes", Json::n(b as f64)),
+                                      ("ms", Json::n(t.elapsed().as_millis() as f64))]).dump());
             Ok(())
         }
         ("POST", "/tokenize") => {

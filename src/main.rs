@@ -1004,7 +1004,28 @@ fn serve_cmd(args: &[String]) {
     let mm: Option<&'static Gguf> = if mmproj.is_empty() { None } else {
         Some(Box::leak(Box::new(Gguf::open(Path::new(&mmproj)).unwrap_or_else(|e| { eprintln!("[normandy] mmproj: {e}"); std::process::exit(1) }))))
     };
-    let engine = normandy::engine::Engine::new_with(g, ctx, cpu, spec, mm).unwrap_or_else(|e| { eprintln!("[normandy] load failed: {e}"); std::process::exit(1) });
+    let mut engine = normandy::engine::Engine::new_with(g, ctx, cpu, spec, mm).unwrap_or_else(|e| { eprintln!("[normandy] load failed: {e}"); std::process::exit(1) });
+    // prompt cache across restarts: same model file, context and cache formats -> the saved conversations come back
+    let prompt_cache = std::env::var("NORMANDY_PROMPT_CACHE_DIR").ok().filter(|d| !d.is_empty()).map(|dir| {
+        let md = std::fs::metadata(&model).ok();
+        let mtime = md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let tag = format!("normandy {} pc1|{}|{}|{}|ctx {ctx}|mmproj {}|kv {}|pool {}{}|cpu {cpu}", env!("CARGO_PKG_VERSION"), model,
+                          md.as_ref().map_or(0, |m| m.len()), mtime, mmproj, env("NORMANDY_KV"), env("NORMANDY_Q4_POOL_F16"), env("NORMANDY_Q4_POOL_I8"));
+        let h = tag.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        let _ = std::fs::create_dir_all(&dir);
+        (Path::new(&dir).join(format!("{h:016x}.bin")), tag)
+    });
+    if let Some((p, tag)) = &prompt_cache {
+        if p.exists() {
+            let t = std::time::Instant::now();
+            match engine.load_cache(p, tag) {
+                Ok((n, b)) => println!("[normandy] prompt cache: {n} entries ({} MB) restored in {:.1?}", b >> 20, t.elapsed()),
+                Err(e) => eprintln!("[normandy] prompt cache not restored: {e}"),
+            }
+            let _ = std::fs::remove_file(p);   // used once: it lives in RAM again (and the file held conversation data)
+        }
+    }
     println!("[normandy] model loaded in {:.1?} on {}", t0.elapsed(), engine.backend_name());
     if alias.is_empty() {
         alias = Path::new(&model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
@@ -1019,7 +1040,7 @@ fn serve_cmd(args: &[String]) {
         println!("[normandy] default sampling from the model: temperature {:?}, top_p {:?}, top_k {:?}, min_p {:?}",
                  defaults.temperature, defaults.top_p, defaults.top_k, defaults.min_p);
     }
-    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model, family, sampling: defaults };
+    let cfg = normandy::server::ServerCfg { host, port, alias, model_path: model, family, sampling: defaults, prompt_cache };
     if let Err(e) = normandy::server::serve(engine, cfg) {
         eprintln!("[normandy] {e}");
         std::process::exit(1);

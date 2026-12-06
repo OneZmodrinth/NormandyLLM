@@ -191,7 +191,70 @@ pub struct HostState {
     q4: Option<q4::Q4Host>,
 }
 
+/// little binary codec for the prompt cache file (lengths as u64 LE, optional parts with a 0/1 tag)
+pub mod pc {
+    use std::io::{Read, Result, Write, Error, ErrorKind};
+    pub fn u(w: &mut impl Write, v: u64) -> Result<()> { w.write_all(&v.to_le_bytes()) }
+    pub fn ru(r: &mut impl Read) -> Result<u64> { let mut b = [0u8; 8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b)) }
+    pub fn bytes(w: &mut impl Write, v: &[u8]) -> Result<()> { u(w, v.len() as u64)?; w.write_all(v) }
+    pub fn rbytes(r: &mut impl Read) -> Result<Vec<u8>> {
+        let n = ru(r)? as usize;
+        if n > (64usize << 30) { return Err(Error::new(ErrorKind::InvalidData, "prompt cache: implausible length")); }
+        let mut v = vec![0u8; n]; r.read_exact(&mut v)?; Ok(v)
+    }
+    pub fn opt(w: &mut impl Write, v: &Option<Vec<u8>>) -> Result<()> {
+        match v { Some(b) => { u(w, 1)?; bytes(w, b) } None => u(w, 0) }
+    }
+    pub fn ropt(r: &mut impl Read) -> Result<Option<Vec<u8>>> { Ok(if ru(r)? == 1 { Some(rbytes(r)?) } else { None }) }
+    pub fn pair(w: &mut impl Write, v: &Option<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        match v { Some((a, b)) => { u(w, 1)?; bytes(w, a)?; bytes(w, b) } None => u(w, 0) }
+    }
+    pub fn rpair(r: &mut impl Read) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(if ru(r)? == 1 { Some((rbytes(r)?, rbytes(r)?)) } else { None })
+    }
+    pub fn u32s(w: &mut impl Write, v: &[u32]) -> Result<()> {
+        u(w, v.len() as u64)?;
+        for x in v { w.write_all(&x.to_le_bytes())?; }
+        Ok(())
+    }
+    pub fn ru32s(r: &mut impl Read) -> Result<Vec<u32>> {
+        let n = ru(r)? as usize;
+        if n > (1usize << 28) { return Err(Error::new(ErrorKind::InvalidData, "prompt cache: implausible token count")); }
+        let mut b = vec![0u8; n * 4];
+        r.read_exact(&mut b)?;
+        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+}
+
 impl HostState {
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let (a, b, c, d) = self.meta;
+        pc::u(w, a as u64)?; pc::u(w, b as u64)?; pc::u(w, c as u64)?; pc::u(w, d as u64)?;
+        pc::u(w, self.conv.len() as u64)?;
+        for x in &self.conv { pc::opt(w, x)?; }
+        pc::u(w, self.ssm.len() as u64)?;
+        for x in &self.ssm { pc::opt(w, x)?; }
+        pc::u(w, self.kv.len() as u64)?;
+        for x in &self.kv { pc::pair(w, x)?; }
+        pc::pair(w, &self.mtp_kv)?;
+        pc::opt(w, &self.h_last)?;
+        match &self.q4 { Some(q) => { pc::u(w, 1)?; q.write_to(w) } None => pc::u(w, 0) }
+    }
+
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<HostState> {
+        let meta = (pc::ru(r)? as usize, pc::ru(r)? as usize, pc::ru(r)? != 0, pc::ru(r)? as i64);
+        let n = pc::ru(r)? as usize;
+        let conv = (0..n).map(|_| pc::ropt(r)).collect::<std::io::Result<Vec<_>>>()?;
+        let n = pc::ru(r)? as usize;
+        let ssm = (0..n).map(|_| pc::ropt(r)).collect::<std::io::Result<Vec<_>>>()?;
+        let n = pc::ru(r)? as usize;
+        let kv = (0..n).map(|_| pc::rpair(r)).collect::<std::io::Result<Vec<_>>>()?;
+        let mtp_kv = pc::rpair(r)?;
+        let h_last = pc::ropt(r)?;
+        let q4 = if pc::ru(r)? == 1 { Some(q4::Q4Host::read_from(r)?) } else { None };
+        Ok(HostState { meta, conv, ssm, kv, mtp_kv, h_last, q4 })
+    }
+
     pub fn bytes(&self) -> usize {
         let v = |x: &Option<Vec<u8>>| x.as_ref().map_or(0, |b| b.len());
         let p = |x: &Option<(Vec<u8>, Vec<u8>)>| x.as_ref().map_or(0, |(a, b)| a.len() + b.len());

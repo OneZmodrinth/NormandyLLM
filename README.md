@@ -154,6 +154,7 @@ floor, and `verify` / `verify-gpu` / `gputest` compare every kernel with exact d
 | `NORMANDY_Q4_POOL_F16=1`, `NORMANDY_Q4_POOL_I8=1` | Qwen4 indexer keys: keep f16 above 128k context / force int8 (int8 vs f16 on text: perplexity equal, top-1 98 %, KL 0.005) |
 | `NORMANDY_MOE_OLD=1` | the previous CPU path for MoE experts in host memory (the default one decodes ~20 % faster, identical output) |
 | `NORMANDY_CACHE`, `NORMANDY_CACHE_RAM_MB` | kernel cache dir, host-RAM prompt cache (8192 MB) |
+| `NORMANDY_PROMPT_CACHE_DIR`, `NORMANDY_PROMPT_CACHE_MB` | prompt cache across restarts: `POST /cache/save` writes the current conversation + the RAM cache (up to 4096 MB) to a file there, the next start with the same model and settings loads it (and deletes the file) – a 5.7k-token conversation continues in 4.5 s instead of 42 s |
 | `NORMANDY_IMAGE_MAX_TOKENS` | image token budget (4096) |
 | `NORMANDY_THREADS` | CPU threads |
 | `NORMANDY_PROFILE=1`, `NORMANDY_GPU_PROFILE=1`, `NORMANDY_TIMING=1` | timing per stage / per kernel |

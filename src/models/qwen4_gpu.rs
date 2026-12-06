@@ -168,6 +168,24 @@ pub(super) struct Q4Host {
 }
 
 impl Q4Host {
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        use super::pc;
+        pc::u32s(w, &self.toks)?;
+        pc::opt(w, &self.ple)?;
+        pc::u(w, self.idx.len() as u64)?;
+        for x in &self.idx { pc::pair(w, x)?; }
+        Ok(())
+    }
+
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Q4Host> {
+        use super::pc;
+        let toks = pc::ru32s(r)?;
+        let ple = pc::ropt(r)?;
+        let n = pc::ru(r)? as usize;
+        let idx = (0..n).map(|_| pc::rpair(r)).collect::<std::io::Result<Vec<_>>>()?;
+        Ok(Q4Host { toks, ple, idx })
+    }
+
     pub fn bytes(&self) -> usize {
         self.toks.len() * 4 + self.ple.as_ref().map_or(0, |v| v.len()) + self.idx.iter().flatten().map(|(a, b)| a.len() + b.len()).sum::<usize>()
     }
