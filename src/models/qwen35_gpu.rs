@@ -178,7 +178,7 @@ pub struct GpuState {
     q4: Option<q4::Q4St>,
 }
 
-pub const PS_SLOTS: usize = 2;
+pub const PS_SLOTS: usize = 3;
 
 /// a prompt checkpoint copied to host memory (prompt cache in RAM): recurrent state, used KV rows, MTP state
 pub struct HostState {
@@ -889,6 +889,9 @@ impl GpuModel {
         let cs = self.chunk;
         let nc = toks.len().div_ceil(cs);
         for (ci, chunk) in toks.chunks(cs).enumerate() {
+            if ci > 0 && crate::engine::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
             let k = if ci + 1 == nc { n_logits.min(chunk.len()) } else { 0 };
             last = self.forward_chunk(st, chunk, k, snap && ci == 0)?;
         }
@@ -1497,7 +1500,7 @@ impl GpuModel {
             d.read_raw(ptr, &mut v)?;
             Ok(v)
         };
-        let mut h = HostState { meta, conv: vec![], ssm: vec![], kv: vec![], mtp_kv: None, h_last: None, q4: self.q4_to_host(st, slot, pos)? };
+        let mut h = HostState { meta, conv: vec![], ssm: vec![], kv: vec![], mtp_kv: None, h_last: None, q4: self.q4_to_host(st, slot, pos, mpos)? };
         for il in 0..c.n_layer {
             let d = &self.devs[self.layers[il].dev];
             match (&st.conv[il], &st.conv_ps[il], &st.ssm[il], &st.ssm_ps[il]) {
@@ -1520,6 +1523,8 @@ impl GpuModel {
             if mpos > 0 {
                 h.mtp_kv = Some((rd(&self.devs[0], k.ptr, mpos * row)?, rd(&self.devs[0], v.ptr, mpos * row)?));
             }
+        } else if self.q4.is_some() && mpos > 0 && st.kv.len() > c.n_layer && st.kv[c.n_layer].is_some() {
+            h.mtp_kv = Some(self.q4_kv_read(st, c.n_layer, mpos)?);
         }
         if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
             h.h_last = Some(rd(&self.devs[0], b.ptr + (slot * a.bytes) as u64, a.bytes)?);
@@ -1554,12 +1559,16 @@ impl GpuModel {
         if let (Some((k, v)), Some((hk, hv))) = (&st.mtp_kv, &h.mtp_kv) {
             self.devs[0].write_raw(k.ptr, hk)?;
             self.devs[0].write_raw(v.ptr, hv)?;
+        } else if self.q4.is_some() && st.kv.len() > self.cfg.n_layer {
+            if let Some((hk, hv)) = &h.mtp_kv {
+                self.q4_kv_write(st, self.cfg.n_layer, hk, hv)?;
+            }
         }
         if let (Some(a), Some(hl)) = (&st.h_last, &h.h_last) {
             self.devs[0].write_raw(a.ptr, hl)?;
         }
         if let Some(qh) = &h.q4 {
-            self.q4_from_host(st, qh, h.meta.0)?;
+            self.q4_from_host(st, qh, h.meta.0, h.meta.1)?;
         }
         (st.pos, st.mtp_pos, st.h_pending, st.rope_delta) = h.meta;
         st.ps_meta = [None; PS_SLOTS];
@@ -1581,7 +1590,7 @@ impl GpuModel {
         if let (Some(a), Some(b)) = (&st.h_last, &st.h_last_ps) {
             self.devs[0].copy(a.ptr, b.ptr + (slot * a.bytes) as u64, a.bytes)?;
         }
-        self.q4_restore(st, slot, pos)?;
+        self.q4_restore(st, slot, pos, mpos)?;
         st.pos = pos;
         st.mtp_pos = mpos;
         st.h_pending = hp;

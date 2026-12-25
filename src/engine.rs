@@ -170,6 +170,7 @@ pub struct Engine {
     /// prompt cache checkpoints: tokens they represent (+ the logits after them for the end-of-prompt one)
     ckpt: Vec<Option<(Vec<u32>, Option<Vec<f32>>)>>,
     im_start: Option<u32>,
+    end_think: Option<u32>,
     /// encoded images by content hash (chat clients resend the whole history every turn)
     images: Vec<(u64, Arc<ImageEmb>)>,
     /// prompt cache in host RAM (LRU): turn checkpoints that other requests pushed out of the GPU state
@@ -177,9 +178,10 @@ pub struct Engine {
     host_budget: usize,
 }
 
-/// checkpoint slots: start of the last turn of the previous prompt, end of the previous prompt
+/// checkpoint slots: start of the last turn of the previous prompt, end of the previous prompt, end of thinking during decode
 const CK_TURN: usize = 0;
 const CK_END: usize = 1;
+const CK_GEN: usize = 2;
 
 impl Engine {
     pub fn new(g: &'static Gguf, n_ctx: usize, cpu: bool, spec: bool) -> Result<Engine, String> {
@@ -200,7 +202,7 @@ impl Engine {
         } else {
             let m = Model::load(g)?;
             let st = m.new_state();
-            Backend::Cpu(Box::new(m), Box::new(st), vec![None, None])
+            Backend::Cpu(Box::new(m), Box::new(st), vec![None; crate::models::qwen35_gpu::PS_SLOTS])
         };
         let spec = spec && matches!(&be, Backend::Gpu(m, _) if m.has_mtp());
         let mut be = be;
@@ -218,8 +220,9 @@ impl Engine {
         let max_draft = match &be { Backend::Gpu(m, _) => m.max_draft, _ => 1 };
         let pmin = std::env::var("NORMANDY_PMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.65);
         let im_start = tok.token_id("<|im_start|>");
+        let end_think = tok.token_id("</think>");
         let host_budget = std::env::var("NORMANDY_CACHE_RAM_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192) << 20;
-        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None, None], im_start, images: vec![], host: vec![], host_budget })
+        Ok(Engine { be, tok, n_ctx, spec, max_draft, pmin, tokens: vec![], ckpt: vec![None; crate::models::qwen35_gpu::PS_SLOTS], im_start, end_think, images: vec![], host: vec![], host_budget })
     }
 
     pub fn backend_name(&self) -> String {
@@ -233,18 +236,21 @@ impl Engine {
         matches!(&self.be, Backend::Gpu(m, _) if m.vision.is_some())
     }
 
-    /// decode + encode an image (cached by content)
+    /// decode + encode an image (LRU-cached by content)
     pub fn image_item(&mut self, bytes: &[u8]) -> Result<Item, String> {
         let h = fnv(bytes);
-        if let Some((_, e)) = self.images.iter().find(|(k, _)| *k == h) {
-            return Ok(Item::Img(e.clone(), h as u32));
+        if let Some(pos) = self.images.iter().position(|(k, _)| *k == h) {
+            let entry = self.images.remove(pos);
+            let emb = entry.1.clone();
+            self.images.push(entry);
+            return Ok(Item::Img(emb, h as u32));
         }
         let Backend::Gpu(m, _) = &mut self.be else { return Err("images need the GPU backend".into()) };
         let img = crate::image::decode(bytes)?;
         let t = std::time::Instant::now();
         let e = Arc::new(m.encode_image(&img)?);
         eprintln!("[normandy] image {}x{} -> {}x{} tokens in {:.0?}", img.w, img.h, e.nx, e.ny, t.elapsed());
-        if self.images.len() >= 16 {
+        if self.images.len() >= 64 {
             self.images.remove(0);
         }
         self.images.push((h, e.clone()));
@@ -356,20 +362,27 @@ impl Engine {
         if !matches!(self.be, Backend::Gpu(..)) {
             return Ok((0, 0));
         }
-        for slot in [CK_TURN, CK_END] {
+        let best_slot = [CK_GEN, CK_END, CK_TURN].into_iter()
+            .filter_map(|slot| self.ckpt[slot].as_ref().map(|(t, _)| (slot, t.len())))
+            .max_by_key(|&(_, len)| len)
+            .map(|(slot, _)| slot);
+        if let Some(slot) = best_slot {
             if let Some((t, _)) = &self.ckpt[slot] {
                 if !self.host.iter().any(|(k, _)| k == t) {
                     self.save_host(slot)?;
                 }
-                break;
             }
         }
         let tmp = path.with_extension("tmp");
         let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        let mut picked = vec![];
+        let mut picked: Vec<(&Vec<u32>, &crate::models::qwen35_gpu::HostState)> = vec![];
         let mut total = 0usize;
         for (k, h) in self.host.iter().rev() {
+            // Skip older strict prefixes of a newer turn already picked for the same conversation
+            if picked.iter().any(|(pk, _)| pk.len() > k.len() && pk.starts_with(k)) {
+                continue;
+            }
             if total + h.bytes() > cap {
                 continue;
             }
@@ -505,7 +518,7 @@ impl Engine {
             }
             eprintln!("[normandy] prompt cache: {} tokens <- RAM ({:.0?})", hl, t.elapsed());
             self.tokens = entry.0.clone();
-            self.ckpt = vec![None, None];
+            self.ckpt = vec![None; crate::models::qwen35_gpu::PS_SLOTS];
             self.host.push(entry); // most recently used
             cached = hl;
         } else if !self.tokens.is_empty() && is_prefix(&prompt, &self.tokens) {
@@ -583,6 +596,7 @@ impl Engine {
         let mut st = Stats { prompt_tokens: prompt_len, cached_tokens: cached, prompt_ms, gen_tokens: 0, gen_ms: 0.0, drafts: 0, accepted: 0, finish: "length" };
         let max_new = s.max_tokens.min(self.n_ctx.saturating_sub(prompt_len + 2));
         let eot = self.tok.eot.clone();
+        let mut saved_think = false;
         let mut next = sample(&logits, s, &mut rng);
         loop {
             if CANCEL.load(Ordering::Relaxed) {
@@ -657,6 +671,10 @@ impl Engine {
                     let _p = crate::prof::scope("step: rollback");
                     m.rollback_to(gs, keep, n)?;
                 }
+                if !saved_think && st.gen_tokens >= 64 && self.end_think.is_some_and(|et| self.tokens.last() == Some(&et)) {
+                    saved_think = true;
+                    let _ = self.save_ckpt(CK_GEN, None);
+                }
                 if stop {
                     break;
                 }
@@ -672,6 +690,10 @@ impl Engine {
                     eprintln!("[trace] decode step {} took {:.0?}", st.gen_tokens, ts.elapsed());
                 }
                 self.tokens.push(next);
+                if !saved_think && st.gen_tokens >= 64 && self.end_think == Some(next) {
+                    saved_think = true;
+                    let _ = self.save_ckpt(CK_GEN, None);
+                }
                 next = sample(&lg, s, &mut rng);
             }
         }

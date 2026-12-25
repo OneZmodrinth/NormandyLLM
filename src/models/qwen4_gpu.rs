@@ -143,7 +143,7 @@ fn stage_cap() -> usize {
 
 fn seg() -> usize {
     static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("NORMANDY_Q4_seg()").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
+    *S.get_or_init(|| std::env::var("NORMANDY_Q4_SEG").ok().and_then(|v| v.parse().ok()).unwrap_or(65536))
 }
 
 /// per-sequence state
@@ -448,6 +448,25 @@ impl GpuModel {
             if short == 0 {
                 if kv < planned {
                     eprintln!("[normandy] measured: {kv} KV rows on the GPUs instead of {planned} (keeps {} MB free per GPU)", margin >> 20);
+                }
+                // If fit_q4_state lowered kv_vram below max_ctx, ensure prefill union-staging buffers exist
+                // (otherwise prefill past kv_vram falls back to unbatched random PCIe reads per token).
+                if let (true, cap @ 1..) = (self.max_ctx > kv, stage_cap()) {
+                    let nwords = self.max_ctx / 32 + 1;
+                    let row = self.cfg.n_head_kv * super::kv_row_bytes(self.kv_q8, self.cfg.head_dim);
+                    for dv in 0..self.devs.len() {
+                        if let Some(q) = self.scratch[dv].q4.as_mut() {
+                            if q.uni.is_none() {
+                                let d = &self.devs[dv];
+                                if let (Ok(bits), Ok(list), Ok(count), Ok(stk), Ok(stv)) =
+                                    (d.alloc(nwords * 4), d.alloc(cap * 4), d.alloc(4), d.alloc(cap * row), d.alloc(cap * row))
+                                {
+                                    let _ = d.zero(&bits);
+                                    q.uni = Some(Uni { bits, nwords, list, count, cap, stk, stv });
+                                }
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1107,9 +1126,9 @@ impl GpuModel {
         let Some(q4s) = st.q4.as_ref() else { return Ok(()) };
         let dm = self.q4d();
         let rw = dm.hc * self.cfg.n_embd;
-        let pos = st.pos;
         for (il, l) in self.layers.iter().enumerate() {
             let dev = &self.devs[l.dev];
+            let pos = if il < self.cfg.n_layer { st.pos } else { st.mtp_pos };
             if let (Some(ring), Some(ps)) = (&q4s.idx_ring[il], &q4s.idx_ps[il]) {
                 let k = dm.kp.max(2);
                 let p0 = pos.saturating_sub(k);
@@ -1118,22 +1137,23 @@ impl GpuModel {
             if l.q4.as_ref().unwrap().ple.is_some() {
                 let (ring, ps) = (q4s.ple_ring.as_ref().unwrap(), q4s.ple_ps.as_ref().unwrap());
                 let h = dm.ple_hist();
-                let p0 = pos.saturating_sub(h);
-                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * h * rw * 4) as u64, rw * 4, dm.ring, p0, pos, true)?;
+                let p0 = st.pos.saturating_sub(h);
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * h * rw * 4) as u64, rw * 4, dm.ring, p0, st.pos, true)?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn q4_restore(&mut self, st: &GpuState, slot: usize, pos: usize) -> Result<(), String> {
+    pub(super) fn q4_restore(&mut self, st: &GpuState, slot: usize, pos: usize, mpos: usize) -> Result<(), String> {
         let Some(q4s) = st.q4.as_ref() else { return Ok(()) };
         let dm = self.q4d();
         let rw = dm.hc * self.cfg.n_embd;
         for (il, l) in self.layers.iter().enumerate() {
             let dev = &self.devs[l.dev];
+            let lpos = if il < self.cfg.n_layer { pos } else { mpos };
             if let (Some(ring), Some(ps)) = (&q4s.idx_ring[il], &q4s.idx_ps[il]) {
                 let k = dm.kp.max(2);
-                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * k * dm.id * 4) as u64, dm.id * 4, dm.ring, pos.saturating_sub(k), pos, false)?;
+                Self::ring_copy(dev, ring.ptr, ps.ptr + (slot * k * dm.id * 4) as u64, dm.id * 4, dm.ring, lpos.saturating_sub(k), lpos, false)?;
             }
             if l.q4.as_ref().unwrap().ple.is_some() {
                 let (ring, ps) = (q4s.ple_ring.as_ref().unwrap(), q4s.ple_ps.as_ref().unwrap());
@@ -1144,7 +1164,7 @@ impl GpuModel {
         Ok(())
     }
 
-    pub(super) fn q4_to_host(&self, st: &GpuState, slot: usize, pos: usize) -> Result<Option<Q4Host>, String> {
+    pub(super) fn q4_to_host(&self, st: &GpuState, slot: usize, pos: usize, mpos: usize) -> Result<Option<Q4Host>, String> {
         let Some(q4s) = st.q4.as_ref() else { return Ok(None) };
         let dm = self.q4d();
         let rw = dm.hc * self.cfg.n_embd;
@@ -1156,10 +1176,11 @@ impl GpuModel {
         let mut h = Q4Host { toks: q4s.toks[..pos.min(q4s.toks.len())].to_vec(), ple: None, idx: vec![] };
         for (il, l) in self.layers.iter().enumerate() {
             let dev = &self.devs[l.dev];
+            let lpos = if il < self.cfg.n_layer { pos } else { mpos };
             h.idx.push(match (&q4s.idx_ps[il], &q4s.pooled[il]) {
                 (Some(ps), Some(pooled)) => {
                     let k = dm.kp.max(2);
-                    Some((rd(dev, ps.ptr + (slot * k * dm.id * 4) as u64, k * dm.id * 4)?, rd(dev, pooled.ptr, pos / dm.kp * dm.prow)?))
+                    Some((rd(dev, ps.ptr + (slot * k * dm.id * 4) as u64, k * dm.id * 4)?, rd(dev, pooled.ptr, lpos / dm.kp * dm.prow)?))
                 }
                 _ => None,
             });
@@ -1171,18 +1192,19 @@ impl GpuModel {
         Ok(Some(h))
     }
 
-    pub(super) fn q4_from_host(&mut self, st: &mut GpuState, h: &Q4Host, pos: usize) -> Result<(), String> {
+    pub(super) fn q4_from_host(&mut self, st: &mut GpuState, h: &Q4Host, pos: usize, mpos: usize) -> Result<(), String> {
         let Some(q4s) = st.q4.as_mut() else { return Ok(()) };
         let dm = self.q4d();
         let rw = dm.hc * self.cfg.n_embd;
         q4s.toks = h.toks.clone();
         for (il, l) in self.layers.iter().enumerate() {
             let dev = &self.devs[l.dev];
+            let lpos = if il < self.cfg.n_layer { pos } else { mpos };
             if let (Some(ring), Some(pooled), Some((raw, pk))) = (&q4s.idx_ring[il], &q4s.pooled[il], &h.idx[il]) {
                 let k = dm.kp.max(2);
                 let row = dm.id * 4;
-                let p0 = pos.saturating_sub(k);
-                for (j, p) in (p0..pos).enumerate() {
+                let p0 = lpos.saturating_sub(k);
+                for (j, p) in (p0..lpos).enumerate() {
                     dev.write_raw(ring.ptr + ((p % dm.ring) * row) as u64, &raw[j * row..(j + 1) * row])?;
                 }
                 if !pk.is_empty() {
