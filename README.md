@@ -1,11 +1,12 @@
 # **NORMANDY**
 
-### An open-source, Opus-built LLM inference engine, written to be fast.
+### An open-source, AI-built LLM inference engine, written to be fast.
 
 Normandy runs GGUF language models on NVIDIA GPUs and x86 CPUs. It is written in Rust with **zero crates** (std only),
 compiles its CUDA kernels **at runtime** (NVRTC + the driver API, loaded with `dlopen`, so no CUDA toolkit is needed to
-build it), and serves an **OpenAI / llama-server compatible HTTP API**. The code base was written by Claude Opus,
-directed and tested on real hardware by the repository owner; other models may extend it in the future.
+build it), and serves an **OpenAI / llama-server compatible HTTP API**. The code base was originally written by Claude Opus
+and further extended by Gemini 4 Neon, directed and tested on real hardware by the repository owner; other models may extend
+it in the future.
 
 On its first target model it decodes **1.3–1.8x faster than llama.cpp** on the same machine (numbers below).
 
@@ -25,9 +26,10 @@ On its first target model it decodes **1.3–1.8x faster than llama.cpp** on the
 - **Mixture of experts beyond VRAM.** Experts that do not fit on the GPUs run on the CPU (AVX2) from host memory; for
   models far larger than RAM a tiered **expert store** (RAM LRU over `O_DIRECT` reads, every disk copy of a shard used
   in parallel, router-based prefetch one layer ahead, routing profiles for pruning) streams them from NVMe.
-- **Long context.** Recurrent-state checkpoints and a host-RAM prompt cache. Qwen4's sparse attention (QSA: each token
-  reads its top 512 blocks of 4 cells, chosen by an indexer) with a KV cache that continues in host memory beyond what
-  fits on the GPUs, so a 1M-token context works on consumer cards.
+- **Long context.** Recurrent-state checkpoints (including post-`</think>` decode checkpoints) and a host-RAM prompt
+  cache (with LRU image caching and Qwen4 MTP state persistence). Qwen4's sparse attention (QSA: each token reads its
+  top 512 blocks of 4 cells, chosen by an indexer) with a KV cache that continues in host memory beyond what fits on the
+  GPUs, so a 1M-token context works on consumer cards.
 - **Vision.** Qwen3-VL / Qwen4 ViT on the GPU (BF16 tensor-core GEMMs, tensor-core attention, 2D RoPE), PNG/JPEG decoding,
   Pillow-compatible resizing.
 - **Chat formats** re-implemented in Rust (Qwen3.5, Qwen4 with its effort levels, DeepSeek-V4.1 with DSML tool calls); tool calls come back as OpenAI
